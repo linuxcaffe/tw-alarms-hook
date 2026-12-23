@@ -21,14 +21,20 @@ task add Pills r:daily due:tomorrow+8h until:due+20h alarm:due
 | `alarm:20min` | 20 minutes from now |
 | `alarm:tomorrow` | that day at `alarm.time` (09:00) |
 | `alarm:-15min`, `alarm:due-15min` | 15 minutes before due (`-15min`: before scheduled, without a due date) |
-| `alarm:due`, `alarm:due+10min`, `alarm:sched-1h` | at, after or before that date |
+| `alarm:due`, `alarm:wait+10min`, `alarm:until-1d` | at, after or before that date: `due`, `sched`, `wait`, `until`, `start`, `entry`, or a date field of your own |
+| `alarm:start+25min` | 25 minutes after you start the task |
+| `alarm:12.due-1h`, `alarm:12.end+45min` | counted from another task's date |
 | `alarm:` | not at all |
 
 Taskwarrior itself reads the times, so what works in `task calc` works here. An offset is kept as
 typed and follows the date when it moves. Anything else is stored as a local date and time.
 
+Another task is stored by its short UUID (`1a2b3c4d.due-1h`), because IDs change. If its date moves, so
+does the alarm; if that task is deleted, the alarm is off.
+
 An alarm must ring while the task is visible: one before `wait` or after `until` is refused, and so is
-a change to a date that would leave the alarm there.
+a change to a date that would leave the alarm there. One gap: when *another* task's date moves, the
+alarms that follow it move too, unchecked.
 
 ## Recurring tasks
 

@@ -137,6 +137,72 @@ def test_text_that_mentions_alarm_is_left_alone(box):
     assert 'alarm' not in box.get()
 
 
+# Any date, of this task or another
+
+def alarm_at(box, desc):
+    u = json.loads(box.sh('task', 'rc.hooks=off', 'rc.verbose=nothing', f'description:{desc}', 'export').stdout)[0]['uuid']
+    return box.state['set'].get(u)
+
+
+def ts(n, clock):
+    return int(datetime.fromisoformat(f'{day(n)}T{clock}').timestamp())
+
+
+@pytest.mark.parametrize('typed,want', [
+    ('wait', (2, '06:00')), ('wait+10min', (2, '06:10')), ('until-1d', (8, '20:00')), ('sched-1h', (4, '08:00')),
+    ('edate+1h', (3, '12:00')), ('due', (5, '12:00')),
+])
+def test_offset_from_any_date(box, typed, want):
+    with open(box.td / 'rc', 'a') as f:
+        f.write('uda.edate.type=date\n')
+    box.task('add', 'x', f'alarm:{typed}' if typed != 'edate+1h' else 'pri:', f'wait:{day(2)}T06:00', f'due:{day(5)}T12:00',
+             f'until:{day(9)}T20:00', f'sched:{day(4)}T09:00', f'edate:{day(3)}T11:00', f'alarm:{typed}')
+    assert box.get()['alarm'] == typed
+    assert alarm_at(box, 'x') == ts(*want)
+
+
+def test_offset_from_start(box):
+    box.task('add', 'x', 'alarm:start+25min')
+    assert box.state['set'] == {}
+    box.task('1', 'start')
+    assert abs(alarm_at(box, 'x') - time.time() - 1500) < 10
+
+
+@pytest.mark.parametrize('typed', ['1.due-1h', '1.due'])
+def test_another_tasks_date_is_followed(box, typed):
+    box.task('add', 'Meeting', f'due:{day(3)}T14:00')
+    out = box.task('add', 'Print', f'alarm:{typed}')
+    uuid = box.get(0, 'description:Meeting')['uuid']
+    assert box.get(0, 'description:Print')['alarm'] == typed.replace('1.', uuid[:8] + '.', 1)
+    assert "follows due of 'Meeting'" in out
+    early = 3600 if '-' in typed else 0
+    assert alarm_at(box, 'Print') == ts(3, '14:00') - early
+    box.task('1', 'modify', f'due:{day(4)}T16:00')
+    assert alarm_at(box, 'Print') == box.state['timer'] == ts(4, '16:00') - early
+    box.task('1', 'delete')
+    assert alarm_at(box, 'Print') is None
+
+
+def test_after_another_task_is_done(box):
+    box.task('add', 'Wash')
+    assert 'none yet' in box.task('add', 'Dry', 'alarm:1.end+45min')
+    box.task('1', 'done')
+    assert abs(alarm_at(box, 'Dry') - time.time() - 2700) < 10
+
+
+@pytest.mark.parametrize('bad', ['77.due-1h', '1.project-1h', '1.nonsense'])
+def test_bad_reference_is_refused(box, bad):
+    box.task('add', 'Meeting', f'due:{day(3)}T14:00')
+    box.task('add', 'Print', f'alarm:{bad}', ok=False)
+
+
+def test_alarm_in_a_filter_is_not_taken_for_the_new_value(box):
+    box.task('add', 'x', f'due:{day(3)}T14:00', 'alarm:-1h')
+    box.task('alarm:-1h', 'modify', 'project:home')
+    box.task('alarm:due', 'or', '1', 'modify', 'project:work')
+    assert box.get()['alarm'] == '-1h' and box.get()['project'] == 'work'
+
+
 # Only while the task is visible
 
 def test_not_before_wait(box):
@@ -164,7 +230,7 @@ def test_a_date_change_cant_strand_an_alarm(box, dates, change):
     box.task('add', 'x', *dates.split())
     before = box.get()
     assert 'hidden' in box.task('1', 'modify', *change.split(), ok=False)
-    assert box.get() == before
+    assert {**box.get(), 'urgency': 0} == {**before, 'urgency': 0}   # urgency drifts by the second
     box.task('1', 'modify', *change.split(), 'alarm:')
 
 
@@ -218,6 +284,11 @@ def test_alarm_given_to_a_template_later(rbox):
     assert rbox.get(0, 'status:recurring')['alarm'] == 'due-1h'
 
 
+def test_template_can_count_from_wait(rbox):
+    rbox.task('add', 'x', 'r:daily', f'due:{day(1)}T08:00', 'rwait:due-2h', 'alarm:wait+5min')
+    assert list(rbox.state['set'].values()) == [int(datetime.fromisoformat(f'{day(1)}T06:05').timestamp())]
+
+
 def test_template_guardrail(rbox):
     out = rbox.task('add', 'x', 'r:daily', f'due:{day(1)}T08:00', 'rwait:due-2h', 'alarm:-3h', ok=False)
     assert 'before wait' in out
@@ -265,7 +336,7 @@ def test_timer_follows_due(box):
 def test_cancelled(box, how):
     box.task('add', 'x', f'alarm:{day(2)}T10:00')
     box.task('1', *how)
-    assert box.state == {'set': {}, 'timer': None}
+    assert box.state == {'set': {}, 'timer': None, 'refs': []}
 
 
 def test_other_tasks_dont_wake_it(box):

@@ -33,21 +33,15 @@ def load():
 
 task = json.loads(raw)
 note = None
-# Taskwarrior replaces a bare alarm:due by the date (before time-defaults) or, typed before due:,
-# by nothing; what was meant is in the command line
-for word in args.split(' -- ', 1)[0].split():
-    if word in ('alarm:due', 'alarm:scheduled', 'alarm:sched'):
-        task['alarm'] = word[6:]
-if task.get('alarm'):
+try:
+    alarms = load()
     try:
-        alarms = load()
-        try:
-            note = alarms.hook(task, None)
-        except alarms.Refused as e:
-            print(f'alarms: {e}')
-            sys.exit(1)
-    except Exception as e:  # never stop the user's command over our own trouble
-        print(f'alarms: {e}', file=sys.stderr)
+        note = alarms.hook(task, None, sys.argv[1:])
+    except alarms.Refused as e:
+        print(f'alarms: {e}')
+        sys.exit(1)
+except Exception as e:  # never stop the user's command over our own trouble
+    print(f'alarms: {e}', file=sys.stderr)
 print(json.dumps(task))
 if note:
     print(f'alarms: {note}')

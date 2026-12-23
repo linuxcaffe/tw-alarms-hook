@@ -13,7 +13,7 @@ if not changed.strip():
 import os
 
 known = ''
-if '"alarm"' not in changed:  # an alarm may just have been removed: is one of these set?
+if '"alarm"' not in changed:  # an alarm just removed, or a task whose date another's alarm follows?
     base = os.environ.get('XDG_STATE_HOME') or os.path.expanduser('~/.local/state')
     try:
         with open(os.path.join(base, 'tw-alarms', 'state.json')) as f:
@@ -21,7 +21,7 @@ if '"alarm"' not in changed:  # an alarm may just have been removed: is one of t
     except OSError:
         sys.exit(0)
     import re
-    if not any(u in known for u in re.findall(r'"uuid":"([0-9a-f-]{36})"', changed)):
+    if not any(u[:8] in known for u in re.findall(r'"uuid":"([0-9a-f-]{36})"', changed)):
         sys.exit(0)
 
 import subprocess

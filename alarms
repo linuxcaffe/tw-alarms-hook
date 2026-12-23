@@ -24,8 +24,14 @@ SOUNDS = '/usr/share/sounds/freedesktop/stereo'
 DEFAULT_SOUND = 'alarm-clock-elapsed'
 PLAYS = 3
 
-ANCHORS = {'due': 'due', 'scheduled': 'scheduled', 'sched': 'scheduled', 'sch': 'scheduled'}
-OFFSET = re.compile(r'(?:(due|scheduled|sched|sch)\s*([-+])|(-))\s*(\S.*)')
+# The dates an offset can count from: these, or any date field the task has (edate). With a task in
+# front (2.due, 1a2b3c4d.due), another task's.
+ANCHORS = ('due', 'scheduled', 'wait', 'until', 'start', 'entry')
+SHORT = {'sched': 'scheduled', 'sch': 'scheduled'}
+REF = r'(?:(\d{1,7}|[0-9a-f]{8}(?:-[0-9a-f-]{1,27})?)\.)?([a-z_]+)'
+OFFSET = re.compile(rf'(?:{REF}\s*([-+])|(-))\s*(\S.*)')
+BARE = re.compile(REF)
+STAMP = re.compile(r'\d{8}T\d{6}Z')
 DATE = re.compile(r'\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d')
 DURATION = re.compile(r'P(?:(\d+)Y)?(?:(\d+)M)?(?:(\d+)W)?(?:(\d+)D)?'
                       r'(?:T(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?)?')
@@ -85,27 +91,73 @@ def calc(text):
     return _calc[text]
 
 
-def offset(value):
-    """(anchor or None, timedelta) if value is an offset from a date on the task, else None.
-    No anchor: due, or scheduled on a task without a due date."""
-    if value in ANCHORS:
-        return ANCHORS[value], timedelta()
+def epoch(stamp):
+    return datetime.strptime(stamp + '+0000', '%Y%m%dT%H%M%SZ%z').timestamp()
+
+
+_refs = {}
+
+
+def other(ref):
+    """The task ref (an ID or UUID) names, or None. Raises when task itself fails."""
+    if ref not in _refs:
+        r = task(ref, 'export')
+        if r.returncode and 'No matches' not in r.stdout + r.stderr:
+            raise RuntimeError(f'task export failed: {(r.stderr or r.stdout).strip()[-200:]}')
+        found = json.loads(r.stdout or '[]') if not r.returncode else []
+        _refs[ref] = found[0] if len(found) == 1 else None
+    return _refs[ref]
+
+
+def offset(value, t):
+    """(ref, field, timedelta) if value is an offset from a date, else None. ref: another task, or
+    None for t itself; field None: due, or scheduled on a task without a due date."""
+    def is_date(ref, name):
+        return name in ANCHORS or bool(ref) or STAMP.fullmatch(str(t.get(name, '')))
+
+    m = BARE.fullmatch(value)
+    if m and is_date(m[1], SHORT.get(m[2], m[2])):
+        return m[1], SHORT.get(m[2], m[2]), timedelta()
     m = OFFSET.fullmatch(value)
-    if not m:
-        return None
-    anchor, sign, minus, length = m.groups()
-    length = calc(length)
+    if not m or (m[2] and not is_date(m[1], SHORT.get(m[2], m[2]))):
+        return None  # tomorrow+9h, eom-2d: Taskwarrior's to read
+    ref, field, sign, _, text = m.groups()
+    length = calc(text)
     if not isinstance(length, timedelta):
-        raise Refused(f"'{value}' isn't an offset I can read; try -15min, due-1h or sched+10min")
-    return ANCHORS.get(anchor), length if sign == '+' else -length
+        raise Refused(f"'{value}' isn't an offset I can read; try -15min, due-1h or wait+10min")
+    return ref, SHORT.get(field, field), length if sign == '+' else -length
 
 
-def check(value, cfg=None):
+def date_of(t, field):
+    """The epoch of a date field of t, or None. A recurring template keeps some as offsets (rwait)."""
+    if t.get('status') == 'recurring' and field in ('wait', 'scheduled', 'until') and t.get('r' + field):
+        return None if t['r' + field].startswith(field) else alarm_time({**t, 'alarm': t['r' + field]})
+    return epoch(t[field]) if STAMP.fullmatch(str(t.get(field, ''))) else None
+
+
+def reference(value, ref, field):
+    """value with its reference as a short UUID (IDs change), checked. Raises Refused."""
+    there = other(ref)
+    if not there:
+        raise Refused(f"'{value}': there is no task {ref}")
+    if field not in ANCHORS + ('end',) and date_of(there, field) is None:
+        raise Refused(f"'{value}': task {ref} has no date called {field}")
+    return there['uuid'][:8] + value[len(ref):], there
+
+
+def check(value, t, cfg=None):
     """(value to store, note for the user or None). Offsets stay as typed, so they follow the
     date; anything else becomes a local date and time. Raises Refused."""
     value = value.strip()
-    if offset(value):
-        return value, None
+    off = offset(value, t)
+    if off:
+        if not off[0]:
+            return value, None
+        value, there = reference(value, off[0], off[1])
+        note = f"alarm follows {off[1]} of '{there['description']}'"
+        if date_of(there, off[1]) is None:
+            note += ', which has none yet'
+        return value, note
     when = calc(value)
     if isinstance(when, timedelta):
         when = datetime.now().replace(microsecond=0) + when
@@ -128,15 +180,16 @@ def alarm_time(t):
     """When task t rings, as an epoch, or None (no date to count from, or an unreadable value)."""
     try:
         value = t['alarm'].strip()
-        off = offset(value)
+        off = offset(value, t)
         if off is None:
             return int(datetime.fromisoformat(value).timestamp())
-        anchor, length = off
-        base = t.get(anchor) if anchor else t.get('due') or t.get('scheduled')
-        if not base:
-            return None
-        base = datetime.strptime(base + '+0000', '%Y%m%dT%H%M%SZ%z')
-        return int((base + length).timestamp())
+        ref, field, length = off
+        if ref:
+            t = other(ref)
+            if not t or t.get('status') == 'deleted':  # its date means nothing any more
+                return None
+        base = date_of(t, field or ('due' if t.get('due') else 'scheduled'))
+        return None if base is None else int(base + length.total_seconds())
     except (Refused, ValueError, OverflowError):
         return None
 
@@ -146,12 +199,7 @@ def visible(t):
     A recurring template has those as offsets (rwait, runtil), so it is judged by its first instance."""
     when = alarm_time(t)
     for field, sign, word in (('wait', 1, 'before'), ('until', -1, 'after')):
-        if t.get('status') == 'recurring':
-            limit = alarm_time({**t, 'alarm': t.get('r' + field, '')})
-        elif t.get(field):
-            limit = datetime.strptime(t[field] + '+0000', '%Y%m%dT%H%M%SZ%z').timestamp()
-        else:
-            limit = None
+        limit = date_of(t, field)
         if when is not None and limit is not None and (limit - when) * sign > 0:
             raise Refused(f"the alarm ({datetime.fromtimestamp(when):%a %d %b %Y %H:%M}) would be {word} "
                           f"{field} ({datetime.fromtimestamp(limit):%a %d %b %Y %H:%M}), when the task is "
@@ -161,22 +209,37 @@ def visible(t):
 def as_offset(t, value):
     """A fixed time on a recurring template, as an offset every instance can use: due-90min."""
     anchor = 'due' if t.get('due') else 'scheduled'
-    base = datetime.strptime(t[anchor] + '+0000', '%Y%m%dT%H%M%SZ%z').timestamp()
-    secs = int(datetime.fromisoformat(value).timestamp() - base)
+    secs = int(datetime.fromisoformat(value).timestamp() - epoch(t[anchor]))
     if not secs:
         return anchor
     size, name = next(u for u in ((86400, 'd'), (3600, 'h'), (60, 'min'), (1, 's')) if secs % u[0] == 0)
     return f"{anchor}{'+' if secs > 0 else '-'}{abs(secs) // size}{name}"
 
 
-def hook(new, old=None):
+def typed(argv):
+    """A bare date in the command line's alarm: (alarm:due, alarm:2.due), or None. Taskwarrior replaces
+    it by the date itself (before time-defaults) or, typed before due:, by nothing."""
+    said = {a.partition(':')[0]: a.partition(':')[2] for a in argv}
+    words, command = said.get('args', '').split(' -- ', 1)[0].split(), said.get('command', '')
+    at = next((i for i, w in enumerate(words) if len(w) >= 3 and command.startswith(w)), None)
+    values = [w[6:] for w in words[at + 1:] if w.startswith('alarm:')] if at is not None else []
+    m = BARE.fullmatch(values[-1]) if values else None
+    return m and (m[1] or SHORT.get(m[2], m[2]) in ANCHORS) and values[-1] or None
+
+
+def hook(new, old=None, argv=()):
     """on-add and on-modify: put the stored value in new, return a note or None. Raises Refused."""
     old = old or {}
     note = None
     template = new.get('status') == 'recurring'
+    bare = typed(argv)
+    if bare:
+        new['alarm'] = bare
+    if not new.get('alarm'):
+        return None
     if new['alarm'] != old.get('alarm'):
-        new['alarm'], note = check(new['alarm'])
-        if template and note and (new.get('due') or new.get('scheduled')):
+        new['alarm'], note = check(new['alarm'], new)
+        if template and note and DATE.fullmatch(new['alarm']) and (new.get('due') or new.get('scheduled')):
             new['alarm'] = as_offset(new, new['alarm'])
             note = f"alarm at {new['alarm']}, for each one"
         if template and new.get('type') != 'chain' and not new.get('runtil'):
@@ -184,7 +247,7 @@ def hook(new, old=None):
                                                     "with until:due+20h, say, it doesn't")
     # A new instance is recurrence's work, never refused. An edit that touches none of these
     # dates isn't stopped by a clash that was already there.
-    fields = ('alarm', 'due', 'scheduled', 'wait', 'until', 'rwait', 'runtil')
+    fields = ('alarm', 'due', 'scheduled', 'wait', 'until', 'start', 'rwait', 'rscheduled', 'runtil')
     if (new.get('status') in ('pending', 'waiting', 'recurring') and (old or 'rtemplate' not in new)
             and any(new.get(f) != old.get(f) for f in fields)):
         visible(new)
@@ -224,7 +287,7 @@ class State:
         os.makedirs(STATE_DIR, exist_ok=True)
         self.lock = open(os.path.join(STATE_DIR, 'lock'), 'w')
         fcntl.flock(self.lock, fcntl.LOCK_EX)
-        self.set, self.timer = {}, None
+        self.set, self.timer, self.refs = {}, None, []
         try:
             with open(STATE) as f:
                 saved = json.load(f)
@@ -236,14 +299,18 @@ class State:
     def __exit__(self, failed, *_):
         if not failed:
             with open(STATE + '.new', 'w') as f:
-                json.dump({'set': self.set, 'timer': self.timer}, f, indent=1)
+                json.dump({'set': self.set, 'timer': self.timer, 'refs': self.refs}, f, indent=1)
             os.replace(STATE + '.new', STATE)
         self.lock.close()
 
     def refresh(self, found, now):
         """An alarm is set while its time is ahead, and stays set until it rings. One whose time
         was already past when it was first seen is never set: an edit doesn't set off old alarms."""
+        found = list(found)
         times = {t['uuid']: alarm_time(t) for t in found}
+        # Tasks others count from: the on-exit hook looks for these too
+        self.refs = sorted({m[1] for t in found
+                            if (m := OFFSET.fullmatch(t['alarm']) or BARE.fullmatch(t['alarm'])) and m[1]})
         self.set = {u: w for u, w in times.items()
                     if w is not None and (w > now or self.set.get(u) == w)}
 
@@ -396,7 +463,7 @@ def listing():
     for t in tasks():
         w = alarm_time(t)
         if w is None:
-            state = 'no date to count from' if t['alarm'].startswith(('-', 'd', 's')) else 'unreadable'
+            state = 'no date to count from'
         elif have.get(t['uuid']) == w:
             state = 'set' if w > now else 'waiting to ring'
         elif w > now:
