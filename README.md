@@ -1,0 +1,77 @@
+- Project: https://github.com/linuxcaffe/tw-alarms-hook
+- Issues:  https://github.com/linuxcaffe/tw-alarms-hook/issues
+
+# tw-alarms
+
+Give a task an `alarm:` and your computer rings at that time, whether or not Taskwarrior is running.
+
+**Status: 0.1.0, not released.** The desktop half (Linux with systemd). Android is next.
+
+```
+task add Tea alarm:4min
+task add Dentist due:2027-01-08T14:00 alarm:-1h
+task add Pills r:daily due:tomorrow+8h until:due+20h alarm:due
+```
+
+## What you can type
+
+| | Rings |
+|---|---|
+| `alarm:5pm`, `alarm:tomorrow+9h`, `alarm:fri+15h`, `alarm:2027-01-08T13:00` | then |
+| `alarm:20min` | 20 minutes from now |
+| `alarm:tomorrow` | that day at `alarm.time` (09:00) |
+| `alarm:-15min`, `alarm:due-15min` | 15 minutes before due (`-15min`: before scheduled, without a due date) |
+| `alarm:due`, `alarm:due+10min`, `alarm:sched-1h` | at, after or before that date |
+| `alarm:` | not at all |
+
+Taskwarrior itself reads the times, so what works in `task calc` works here. An offset is kept as
+typed and follows the date when it moves. Anything else is stored as a local date and time.
+
+An alarm must ring while the task is visible: one before `wait` or after `until` is refused, and so is
+a change to a date that would leave the alarm there.
+
+## Recurring tasks
+
+Made for [recurrence-overhaul](https://github.com/linuxcaffe/tw-recurrence_overhaul-hook). Each
+instance counts from its own dates. A fixed time on a recurring task becomes an offset
+(`due:thu+8h alarm:wed+20h` is stored as `due-12h`), so every instance can use it.
+
+The next instance appears when this one is done or expires. So a daily task you don't tick off has no
+alarm tomorrow, unless it expires: `until:due+20h`.
+
+## The `alarms` command
+
+`alarms` lists what's coming, `alarms test` makes the noise. `alarms arm` and `alarms ring` are for the
+hook and the timers.
+
+## Settings
+
+In `~/.task/config/alarm.rc`; a line in `~/.task/local.rc` wins, for one machine. See the comments there:
+`alarm.time`, `alarm.clock`, `alarm.sound`, `alarm.cmd`.
+
+## How it works
+
+- **on-add, on-modify:** check the value and store it.
+- **on-exit:** when an alarm changed, set one systemd user timer for the first alarm ahead.
+- **That timer** runs `alarms ring`: a notification that stays until you close it, the sound three
+  times, and the next timer.
+- **`tw-alarms-tick.timer`,** every 10 minutes: sets the timer again after a reboot, picks up tasks that
+  came in by sync, makes a missing recurring instance, and retries an alarm that couldn't be shown.
+
+The list of set alarms is per machine: `~/.local/state/tw-alarms/state.json`.
+
+## Limits
+
+- A sleeping computer rings when it wakes; the notification then says what time it was set for.
+- An alarm synced in from another machine is seen at the next tick, up to 10 minutes later. If its time
+  has already passed by then, it doesn't ring here.
+- `alarm` is text to Taskwarrior: `alarm.before:tomorrow` doesn't work, `alarms` lists them in order.
+- With `verbose=nothing`, Taskwarrior hides what the hooks say, but a refused alarm is still refused.
+
+## Try it without installing
+
+`./try.sh task add Tea alarm:1min` uses scratch data, but really rings. `./try.sh --clean` cleans up.
+
+Tests: `python3 -m pytest -q tests`
+
+MIT License

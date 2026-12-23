@@ -1,0 +1,436 @@
+#!/usr/bin/env python3
+"""alarms: ring when a task's alarm: says so (tw-alarms, Taskwarrior 2.6+)
+
+  alarms              what is coming up
+  alarms arm          bring the timer in line with the tasks (the on-exit hook runs this)
+  alarms ring         ring what is due, then set the next timer (the timers run this)
+  alarms test         make the noise now, for no task
+
+The hooks load this file as a module: hook() turns what was typed into what is stored.
+"""
+import json
+import os
+import re
+import sys
+import time
+from datetime import datetime, timedelta
+
+VERSION = '0.1.0'
+TASK_DIR = os.environ.get('TW_TASK_DIR') or os.path.expanduser('~/.task')
+DEFAULT_STATE = os.path.expanduser('~/.local/state')
+STATE_DIR = os.path.join(os.environ.get('XDG_STATE_HOME') or DEFAULT_STATE, 'tw-alarms')
+STATE = os.path.join(STATE_DIR, 'state.json')
+SOUNDS = '/usr/share/sounds/freedesktop/stereo'
+DEFAULT_SOUND = 'alarm-clock-elapsed'
+PLAYS = 3
+
+ANCHORS = {'due': 'due', 'scheduled': 'scheduled', 'sched': 'scheduled', 'sch': 'scheduled'}
+OFFSET = re.compile(r'(?:(due|scheduled|sched|sch)\s*([-+])|(-))\s*(\S.*)')
+DATE = re.compile(r'\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d')
+DURATION = re.compile(r'P(?:(\d+)Y)?(?:(\d+)M)?(?:(\d+)W)?(?:(\d+)D)?'
+                      r'(?:T(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?)?')
+
+
+class Refused(Exception):
+    """A value alarm: can't use; the text is for the user."""
+
+
+# ── Settings: alarm.rc, then this station's local.rc ─────────────────────────
+
+def settings():
+    cfg = {}
+    for path in ('config/alarm.rc', 'local.rc'):
+        try:
+            with open(os.path.join(TASK_DIR, path)) as f:
+                for line in f:
+                    key, eq, value = line.split('#', 1)[0].partition('=')
+                    if eq and key.strip().startswith('alarm.'):
+                        cfg[key.strip()[6:]] = value.strip()
+        except OSError:
+            pass
+    return cfg
+
+
+def clock(cfg):
+    """Which clock this station uses: 'desktop', or None for no alarms here."""
+    import shutil
+    name = cfg.get('clock') or ('desktop' if shutil.which('systemd-run') else 'off')
+    return 'desktop' if name == 'desktop' else None
+
+
+# ── Time: Taskwarrior does the reading ───────────────────────────────────────
+
+def task(*args):
+    import subprocess
+    return subprocess.run(
+        ['task', 'rc.hooks=off', 'rc.confirmation=no', 'rc.verbose=nothing', 'rc.gc=off',
+         'rc.recurrence=no', 'rc.context=none', 'rc.color=off', *args],
+        stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=10)
+
+
+_calc = {}
+
+
+def calc(text):
+    """What Taskwarrior makes of text: a datetime, a timedelta, or None."""
+    if text not in _calc:
+        out = '' if text.startswith('rc') else task('calc', text).stdout.strip()
+        value = None
+        if DATE.fullmatch(out):
+            value = datetime.fromisoformat(out)
+        elif out != 'P' and (m := DURATION.fullmatch(out)):
+            y, mo, w, d, h, mi, s = (int(g or 0) for g in m.groups())
+            value = timedelta(days=y * 365 + mo * 30 + w * 7 + d, hours=h, minutes=mi, seconds=s)
+        _calc[text] = value
+    return _calc[text]
+
+
+def offset(value):
+    """(anchor or None, timedelta) if value is an offset from a date on the task, else None.
+    No anchor: due, or scheduled on a task without a due date."""
+    if value in ANCHORS:
+        return ANCHORS[value], timedelta()
+    m = OFFSET.fullmatch(value)
+    if not m:
+        return None
+    anchor, sign, minus, length = m.groups()
+    length = calc(length)
+    if not isinstance(length, timedelta):
+        raise Refused(f"'{value}' isn't an offset I can read; try -15min, due-1h or sched+10min")
+    return ANCHORS.get(anchor), length if sign == '+' else -length
+
+
+def check(value, cfg=None):
+    """(value to store, note for the user or None). Offsets stay as typed, so they follow the
+    date; anything else becomes a local date and time. Raises Refused."""
+    value = value.strip()
+    if offset(value):
+        return value, None
+    when = calc(value)
+    if isinstance(when, timedelta):
+        when = datetime.now().replace(microsecond=0) + when
+    elif when is None:
+        raise Refused(f"'{value}' isn't a time Taskwarrior can read; try 5pm, tomorrow+9h, "
+                      "fri+15h, 20min (from now) or -15min (before due)")
+    elif not (when.hour or when.minute or when.second) and not re.search(r'\dT\d', value):
+        try:  # a day without a time: nobody means midnight
+            hour, minute = (cfg or settings()).get('time', '09:00').split(':')
+            when = when.replace(hour=int(hour), minute=int(minute))
+        except ValueError:
+            when = when.replace(hour=9)
+    note = f"alarm {when:%a %d %b %Y %H:%M}"
+    if when <= datetime.now():
+        note += ', already past: it will not ring'
+    return when.isoformat(), note
+
+
+def alarm_time(t):
+    """When task t rings, as an epoch, or None (no date to count from, or an unreadable value)."""
+    try:
+        value = t['alarm'].strip()
+        off = offset(value)
+        if off is None:
+            return int(datetime.fromisoformat(value).timestamp())
+        anchor, length = off
+        base = t.get(anchor) if anchor else t.get('due') or t.get('scheduled')
+        if not base:
+            return None
+        base = datetime.strptime(base + '+0000', '%Y%m%dT%H%M%SZ%z')
+        return int((base + length).timestamp())
+    except (Refused, ValueError, OverflowError):
+        return None
+
+
+def visible(t):
+    """Raise Refused if t's alarm would ring while the task is hidden: before wait, after until.
+    A recurring template has those as offsets (rwait, runtil), so it is judged by its first instance."""
+    when = alarm_time(t)
+    for field, sign, word in (('wait', 1, 'before'), ('until', -1, 'after')):
+        if t.get('status') == 'recurring':
+            limit = alarm_time({**t, 'alarm': t.get('r' + field, '')})
+        elif t.get(field):
+            limit = datetime.strptime(t[field] + '+0000', '%Y%m%dT%H%M%SZ%z').timestamp()
+        else:
+            limit = None
+        if when is not None and limit is not None and (limit - when) * sign > 0:
+            raise Refused(f"the alarm ({datetime.fromtimestamp(when):%a %d %b %Y %H:%M}) would be {word} "
+                          f"{field} ({datetime.fromtimestamp(limit):%a %d %b %Y %H:%M}), when the task is "
+                          f"hidden; change one of them, or clear the alarm with alarm:")
+
+
+def as_offset(t, value):
+    """A fixed time on a recurring template, as an offset every instance can use: due-90min."""
+    anchor = 'due' if t.get('due') else 'scheduled'
+    base = datetime.strptime(t[anchor] + '+0000', '%Y%m%dT%H%M%SZ%z').timestamp()
+    secs = int(datetime.fromisoformat(value).timestamp() - base)
+    if not secs:
+        return anchor
+    size, name = next(u for u in ((86400, 'd'), (3600, 'h'), (60, 'min'), (1, 's')) if secs % u[0] == 0)
+    return f"{anchor}{'+' if secs > 0 else '-'}{abs(secs) // size}{name}"
+
+
+def hook(new, old=None):
+    """on-add and on-modify: put the stored value in new, return a note or None. Raises Refused."""
+    old = old or {}
+    note = None
+    template = new.get('status') == 'recurring'
+    if new['alarm'] != old.get('alarm'):
+        new['alarm'], note = check(new['alarm'])
+        if template and note and (new.get('due') or new.get('scheduled')):
+            new['alarm'] = as_offset(new, new['alarm'])
+            note = f"alarm at {new['alarm']}, for each one"
+        if template and new.get('type') != 'chain' and not new.get('runtil'):
+            note = (note + '; ' if note else '') + ("the next one's alarm waits until this one is done; "
+                                                    "with until:due+20h, say, it doesn't")
+    # A new instance is recurrence's work, never refused. An edit that touches none of these
+    # dates isn't stopped by a clash that was already there.
+    fields = ('alarm', 'due', 'scheduled', 'wait', 'until', 'rwait', 'runtil')
+    if (new.get('status') in ('pending', 'waiting', 'recurring') and (old or 'rtemplate' not in new)
+            and any(new.get(f) != old.get(f) for f in fields)):
+        visible(new)
+    return note
+
+
+def tasks():
+    """Every open task with an alarm. Raises rather than answer 'none' when task fails: an empty
+    answer would cancel every alarm."""
+    r = task('(', 'status:pending', 'or', 'status:waiting', ')', 'alarm.any:', 'export')
+    if r.returncode:
+        raise RuntimeError(f'task export failed: {(r.stderr or r.stdout).strip()[-200:]}')
+    return [t for t in json.loads(r.stdout or '[]') if t.get('alarm')]
+
+
+def spawn():
+    """Let recurrence make the instances that are missing. An instance that expired (until) is only
+    followed by the next when a command runs with hooks on, and nobody may be typing any."""
+    r = task('status:recurring', 'alarm.any:', 'export')
+    templates = {t['uuid'] for t in json.loads(r.stdout or '[]')} if not r.returncode else set()
+    if templates:
+        now = datetime.utcnow().strftime('%Y%m%dT%H%M%SZ')
+        if templates - {t.get('rtemplate') for t in tasks() if t.get('until', '9') > now}:
+            import subprocess
+            subprocess.run(['task', 'rc.verbose=nothing', 'rc.confirmation=no', 'rc.context=none', 'ids'],
+                           stdin=subprocess.DEVNULL, capture_output=True, timeout=30,
+                           env=dict(os.environ, TW_NOINTERACT='1', TW_CLIENT='alarms'))
+
+
+# ── State: the alarms this station has set, and the timer waiting for the first ──
+
+class State:
+    """with State() as s: the state, locked; saved on the way out unless there was an error."""
+
+    def __enter__(self):
+        import fcntl
+        os.makedirs(STATE_DIR, exist_ok=True)
+        self.lock = open(os.path.join(STATE_DIR, 'lock'), 'w')
+        fcntl.flock(self.lock, fcntl.LOCK_EX)
+        self.set, self.timer = {}, None
+        try:
+            with open(STATE) as f:
+                saved = json.load(f)
+            self.set, self.timer = saved['set'], saved['timer']
+        except (OSError, ValueError, KeyError):
+            pass
+        return self
+
+    def __exit__(self, failed, *_):
+        if not failed:
+            with open(STATE + '.new', 'w') as f:
+                json.dump({'set': self.set, 'timer': self.timer}, f, indent=1)
+            os.replace(STATE + '.new', STATE)
+        self.lock.close()
+
+    def refresh(self, found, now):
+        """An alarm is set while its time is ahead, and stays set until it rings. One whose time
+        was already past when it was first seen is never set: an edit doesn't set off old alarms."""
+        times = {t['uuid']: alarm_time(t) for t in found}
+        self.set = {u: w for u, w in times.items()
+                    if w is not None and (w > now or self.set.get(u) == w)}
+
+
+# ── The desktop clock: a systemd user timer, notify-send, paplay ─────────────
+
+def unit():
+    """Timer name. A scratch setup (its own XDG_STATE_HOME) must not touch the real timers."""
+    if os.path.dirname(STATE_DIR) == DEFAULT_STATE:
+        return 'tw-alarms'
+    import zlib
+    return f'tw-alarms-scratch{zlib.crc32(STATE_DIR.encode()):08x}'
+
+
+def run(*cmd):
+    import subprocess
+    return subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=10)
+
+
+def start(name, *when):
+    env = [f'--setenv={k}={os.environ[k]}'
+           for k in ('PATH', 'TASKRC', 'TASKDATA', 'TW_TASK_DIR', 'XDG_STATE_HOME') if os.environ.get(k)]
+    return run('systemd-run', '--user', '--quiet', '--collect', f'--unit={name}', *when, *env,
+               sys.executable, os.path.realpath(__file__), 'ring')
+
+
+def set_timer(state, now):
+    """One timer, for the first alarm ahead."""
+    ahead = min((w for w in state.set.values() if w > now), default=None)
+    if state.timer and state.timer != ahead:
+        run('systemctl', '--user', 'stop', f'{unit()}-{state.timer}.timer')
+        state.timer = None
+    if ahead is None:
+        return
+    name = f'{unit()}-{ahead}'
+    if state.timer and not run('systemctl', '--user', 'is-active', name + '.timer').returncode:
+        return
+    r = start(name, f'--on-calendar=@{ahead}', '--timer-property=AccuracySec=1s')
+    if r.returncode:
+        raise RuntimeError(f"couldn't set the timer: {r.stderr.strip()[-200:]}")
+    state.timer = ahead
+
+
+def sound_file(name):
+    """The file for alarm.sound (a path, or a name in the desktop's sounds), or None for silent.
+    A sound that isn't there falls back to the default: a wrong name must not mean silence."""
+    if name == 'silent':
+        return None
+    for n in (name, DEFAULT_SOUND):
+        if n:
+            for path in (os.path.expanduser(n), *(f'{SOUNDS}/{n}{e}' for e in ('', '.oga', '.ogg', '.wav'))):
+                if os.path.isabs(path) and os.path.isfile(path):
+                    return path
+    return None
+
+
+def show(t, when, cfg):
+    """Put one alarm in front of the user. True if that worked."""
+    import subprocess
+    if cfg.get('cmd'):
+        env = dict(os.environ, ALARM_DESCRIPTION=t['description'], ALARM_UUID=t.get('uuid', ''),
+                   ALARM_PROJECT=t.get('project', ''), ALARM_TIME=f'{datetime.fromtimestamp(when):%Y-%m-%dT%H:%M}')
+        return subprocess.run(['sh', '-c', cfg['cmd']], stdin=subprocess.DEVNULL, env=env).returncode == 0
+    body = f'{datetime.fromtimestamp(when):%H:%M}'
+    if time.time() - when > 120:
+        body = f'late: it was set for {datetime.fromtimestamp(when):%a %d %b %H:%M}'
+    if t.get('due'):
+        due = datetime.strptime(t['due'] + '+0000', '%Y%m%dT%H%M%SZ%z').astimezone()
+        body += f'\ndue {due:%a %d %b %H:%M}'
+    body = body.replace('&', '&amp;').replace('<', '&lt;')
+    r = run('notify-send', '--urgency=critical', '--icon=appointment-soon', '--app-name=tw-alarms',
+            '--', t['description'], body)
+    if r.returncode:
+        print(f'alarms: notify-send: {r.stderr.strip()}', file=sys.stderr)
+    return r.returncode == 0
+
+
+def play(cfg):
+    import subprocess
+    path = None if cfg.get('cmd') else sound_file(cfg.get('sound'))
+    for _ in range(PLAYS if path else 0):
+        subprocess.run(['paplay', path], stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60)
+
+
+# ── Commands ─────────────────────────────────────────────────────────────────
+
+def arm():
+    cfg = settings()
+    if not clock(cfg):
+        return 0
+    with State() as s:
+        now = int(time.time())
+        s.refresh(tasks(), now)
+        set_timer(s, now)
+        due = any(w <= now for w in s.set.values())
+    if due:  # rings on its own, so the command that got us here doesn't wait for the noise
+        start(f'{unit()}-now')
+    return 0
+
+
+def ring():
+    cfg = settings()
+    if not clock(cfg):
+        return 0
+    try:
+        spawn()
+    except Exception as e:  # what is already set still rings
+        print(f'alarms: {e}', file=sys.stderr)
+    with State() as s:
+        now = int(time.time())
+        found = {t['uuid']: t for t in tasks()}
+        s.refresh(found.values(), now)
+        due = sorted((w, u) for u, w in s.set.items() if w <= now)
+        for _, u in due:
+            del s.set[u]
+        set_timer(s, now)
+    failed = {}
+    for w, u in due:
+        try:
+            ok = show(found[u], w, cfg)
+        except Exception as e:
+            print(f'alarms: {e}', file=sys.stderr)
+            ok = False
+        if not ok:
+            failed[u] = w
+    if failed:  # nobody logged in yet, say: still set, so the next tick tries again
+        with State() as s:
+            for u, w in failed.items():
+                s.set.setdefault(u, w)
+    if len(failed) < len(due):
+        play(cfg)
+    return 1 if failed else 0
+
+
+def test():
+    cfg = settings()
+    ok = show({'description': 'tw-alarms test'}, int(time.time()), cfg)
+    play(cfg)
+    return 0 if ok else 1
+
+
+def listing():
+    cfg = settings()
+    if not clock(cfg):
+        print('alarms are off on this station (alarm.clock)')
+    with State() as s:
+        have = dict(s.set)
+    now = time.time()
+    rows = []
+    for t in tasks():
+        w = alarm_time(t)
+        if w is None:
+            state = 'no date to count from' if t['alarm'].startswith(('-', 'd', 's')) else 'unreadable'
+        elif have.get(t['uuid']) == w:
+            state = 'set' if w > now else 'waiting to ring'
+        elif w > now:
+            state = 'not set yet'
+        else:
+            continue
+        rows.append((w or 0, t, state))
+    if not rows:
+        print('No alarms coming up.')
+    for w, t, state in sorted(rows, key=lambda r: r[0]):
+        when = f'{datetime.fromtimestamp(w):%a %d %b %H:%M}' if w else '-'
+        print(f"{when:<17} {t.get('id') or t['uuid'][:8]:>4}  {t['description']}  ({t['alarm']}, {state})"
+              if state != 'set' else f"{when:<17} {t.get('id') or t['uuid'][:8]:>4}  {t['description']}")
+    return 0
+
+
+def main(argv):
+    commands = {'list': listing, 'arm': arm, 'ring': ring, 'test': test}
+    name = argv[0] if argv else 'list'
+    if name in ('-h', '--help', 'help'):
+        print(__doc__.strip())
+        return 0
+    if name == '--version':
+        print(VERSION)
+        return 0
+    if name not in commands or len(argv) > 1:
+        print(__doc__.strip(), file=sys.stderr)
+        return 2
+    try:
+        return commands[name]()
+    except Exception as e:
+        print(f'alarms: {e}', file=sys.stderr)
+        return 1
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv[1:]))

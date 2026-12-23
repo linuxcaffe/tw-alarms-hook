@@ -1,0 +1,19 @@
+# alarm.rc: tw-alarms settings. Included from .taskrc, because Taskwarrior must know the field.
+# A station's own settings go in ~/.task/local.rc (same names) and win over these.
+
+uda.alarm.type  = string
+uda.alarm.label = Alarm
+uda.alarm.indicator = ⏰
+
+# The time of day for an alarm given only a day (alarm:tomorrow)
+alarm.time = 09:00
+
+# Who rings on this station: desktop, or off. Unset: desktop where systemd is, else off.
+# alarm.clock = desktop
+
+# A sound file, a name from /usr/share/sounds/freedesktop/stereo, or silent
+# alarm.sound = alarm-clock-elapsed
+
+# Your own command instead of the notification and sound. It gets $ALARM_DESCRIPTION, $ALARM_TIME,
+# $ALARM_PROJECT and $ALARM_UUID; if it fails, the alarm is tried again within 10 minutes.
+# alarm.cmd =
