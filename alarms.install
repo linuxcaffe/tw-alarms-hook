@@ -13,7 +13,7 @@ set -euo pipefail
 
 VERSION="0.1.0"
 APPNAME="alarms"
-BASE_URL="https://raw.githubusercontent.com/linuxcaffe/tw-alarms/main"
+BASE_URL="https://raw.githubusercontent.com/linuxcaffe/tw-alarm-hook/main"
 
 RED='\033[0;31m'
 GREEN='\033[0;32m'

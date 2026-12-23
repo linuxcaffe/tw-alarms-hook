@@ -535,7 +535,7 @@ def keep_job():
     went on 2026-11-07 and nobody noticed), so every run looks."""
     if os.path.isfile(JOB) and f'Job {JOB_ID}:' not in must('termux-job-scheduler', '--pending'):
         must('termux-job-scheduler', '--job-id', str(JOB_ID), '--script', JOB,
-             '--period-ms', '900000', '--network', 'none', '--persisted', 'true')
+             '--period-ms', '900000', '--network', 'none', '--battery-not-low', 'false', '--persisted', 'true')
 
 
 def tick_on(name):
