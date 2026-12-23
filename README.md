@@ -1,5 +1,5 @@
-- Project: https://github.com/linuxcaffe/tw-alarm-hook
-- Issues:  https://github.com/linuxcaffe/tw-alarm-hook/issues
+- Project: https://github.com/linuxcaffe/tw-alarms-hook
+- Issues:  https://github.com/linuxcaffe/tw-alarms-hook/issues
 
 # tw-alarms
 
