@@ -5,7 +5,8 @@
 
 Give a task an `alarm:` and your computer rings at that time, whether or not Taskwarrior is running.
 
-**Status: 0.1.0, not released.** The desktop half (Linux with systemd). Android is next.
+**Status: 0.1.0, not released.** Linux with systemd, and Android (Termux) with Fossify Clock;
+the Android half has only run against a fake `am` so far.
 
 ```
 task add Tea alarm:4min
@@ -43,7 +44,8 @@ instance counts from its own dates. A fixed time on a recurring task becomes an 
 (`due:thu+8h alarm:wed+20h` is stored as `due-12h`), so every instance can use it.
 
 The next instance appears when this one is done or expires. So a daily task you don't tick off has no
-alarm tomorrow, unless it expires: `until:due+20h`.
+alarm tomorrow, unless it expires: `until:due+20h`. The hook warns when you set such an alarm, and the
+desktop notification says it again.
 
 ## The `alarms` command
 
@@ -63,6 +65,11 @@ In `~/.task/config/alarm.rc`; a line in `~/.task/local.rc` wins, for one machine
   times, and the next timer.
 - **`tw-alarms-tick.timer`,** every 10 minutes: sets the timer again after a reboot, picks up tasks that
   came in by sync, makes a missing recurring instance, and retries an alarm that couldn't be shown.
+
+**On Android,** Fossify Clock does the waiting and the ringing (`alarm.clock = fossify` in the phone's
+`local.rc`). It takes an hour and a minute but no date, so alarms are handed over up to a day ahead, and
+cancelled again if the task is done or its alarm moves. They ring on the whole minute, never early.
+`alarm.sound = Ripple` names one of the phone's own alarm sounds.
 
 The list of set alarms is per machine: `~/.local/state/tw-alarms/state.json`.
 

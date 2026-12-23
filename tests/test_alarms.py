@@ -24,7 +24,7 @@ class Box:
         for d in ('hooks', 'config', 'scripts'):
             (td / d).mkdir(parents=True)
         (tmp / 'bin').mkdir()
-        for name in ('systemd-run', 'systemctl', 'notify-send', 'paplay'):
+        for name in ('systemd-run', 'systemctl', 'notify-send', 'paplay', 'am'):
             p = tmp / 'bin' / name
             p.write_text(FAKE)
             p.chmod(0o755)
@@ -37,7 +37,7 @@ class Box:
                                f'recurrence=no\nuda.rtemplate.type=string\n'
                                f'include {td}/config/alarm.rc\n')
         self.env = {k: v for k, v in os.environ.items() if not k.startswith(('TW_', 'TASK'))}
-        self.env.update(TW_TASK_DIR=str(td), TASKRC=str(td / 'rc'), XDG_STATE_HOME=str(tmp / 'state'),
+        self.env.update(TW_TASK_DIR=str(td), TASKRC=str(td / 'rc'), XDG_STATE_HOME=str(tmp / 'state'), ALARMS_PAUSE='0',
                         FAKE_LOG=str(self.log), PATH=f"{tmp / 'bin'}:{os.environ['PATH']}")
         self.td = td
 
@@ -309,9 +309,13 @@ def test_expired_instance_is_followed_without_a_command(rbox):
 
 def test_says_that_an_undone_one_holds_up_the_next(rbox):
     out = rbox.task('add', 'Pills', 'r:daily', f'due:{day(1)}T08:00', 'alarm:-10min')
-    assert 'waits until this one is done' in out
+    assert 'WARNING' in out
     out = rbox.task('add', 'Pills', 'r:daily', f'due:{day(1)}T08:00', 'runtil:due+20h', 'alarm:-10min')
-    assert 'waits' not in out
+    assert 'WARNING' not in out
+    template = [x for x in json.loads(rbox.sh('task', 'rc.hooks=off', 'rc.verbose=nothing', 'export').stdout)
+                if x.get('runtil')][0]['uuid']
+    assert 'WARNING' not in rbox.task(template, 'modify', 'project:health')
+    assert 'WARNING' in rbox.task(template, 'modify', 'runtil:')
 
 
 # Setting the timer
@@ -336,7 +340,7 @@ def test_timer_follows_due(box):
 def test_cancelled(box, how):
     box.task('add', 'x', f'alarm:{day(2)}T10:00')
     box.task('1', *how)
-    assert box.state == {'set': {}, 'timer': None, 'refs': []}
+    assert box.state == {'set': {}, 'timer': None, 'refs': [], 'handed': {}}
 
 
 def test_other_tasks_dont_wake_it(box):
@@ -425,3 +429,87 @@ def test_off_on_this_station(box):
 def test_list(box):
     box.task('add', 'Dentist', f'alarm:{day(2)}T10:00')
     assert 'Dentist' in box.alarms().stdout
+
+
+def test_notification_says_the_next_one_waits(box):
+    box.task('add', 'Pills', 'rtemplate:abc', f'alarm:{day(2)}T10:00')
+    box.make_due()
+    box.alarms('ring')
+    assert 'no alarm for the next one' in box.log.read_text()
+
+
+# Fossify Clock (a fake am)
+
+@pytest.fixture
+def fbox(box):
+    (box.td / 'local.rc').write_text('alarm.clock = fossify\n')
+    (box.td / 'hooks' / 'on-exit_zz-alarms.py').unlink()   # its arm works in the background; ring is the same work
+    return box
+
+
+def soon(**ahead):
+    return (datetime.now() + timedelta(**ahead)).replace(second=0, microsecond=0)
+
+
+def test_fossify_set_once(fbox):
+    at = soon(hours=3)
+    fbox.task('add', 'Dentist', f'alarm:{at.isoformat()}')
+    assert fbox.alarms('ring').returncode == 0 and fbox.alarms('ring').returncode == 0
+    [call] = fbox.calls('am')
+    assert f'HOUR {at.hour} ' in call and f'MINUTES {at.minute} ' in call and 'SKIP_UI true' in call
+    assert f"Dentist [{fbox.get()['uuid'][:8]} {at:%H:%M}]" in call and 'RINGTONE' not in call
+
+
+def test_fossify_waits_until_a_day_before(fbox):
+    fbox.task('add', 'x', f'alarm:{soon(hours=25).isoformat()}')
+    fbox.alarms('ring')
+    assert not fbox.calls('am') and len(fbox.state['set']) == 1
+
+
+@pytest.mark.parametrize('change,left', [('done', 0), ('modify alarm:', 0), ('modify alarm:5h', 1)])
+def test_fossify_cancel(fbox, change, left):
+    fbox.task('add', 'x', f'alarm:{soon(hours=3).isoformat()}')
+    fbox.alarms('ring')
+    tag = list(fbox.state['handed'].values())[0][2]
+    fbox.task('1', *change.split())
+    fbox.alarms('ring')
+    calls = fbox.calls('am')
+    assert 'DISMISS_ALARM' in calls[1] and calls[1].endswith(tag)
+    assert len(calls) == 2 + left == 2 + len(fbox.state['handed'])
+
+
+def test_fossify_never_early_nor_the_current_minute(fbox):
+    fbox.task('add', 'x', 'alarm:20s')
+    fbox.alarms('ring')
+    when, minute, _ = list(fbox.state['handed'].values())[0]
+    assert minute >= when and minute % 60 == 0 and minute > time.time()
+
+
+def test_fossify_failure_is_tried_again(fbox):
+    fbox.task('add', 'x', f'alarm:{soon(hours=3).isoformat()}')
+    fail = Path(f'{fbox.log}.fail-am')
+    fail.touch()
+    assert fbox.alarms('ring').returncode == 1 and fbox.state['handed'] == {}
+    fail.unlink()
+    assert fbox.alarms('ring').returncode == 0 and len(fbox.state['handed']) == 1
+
+
+@pytest.mark.parametrize('sound', ['silent', 'file', 'no-such'])
+def test_fossify_sound(fbox, sound):
+    f = fbox.dir / 'my.ogg'
+    f.touch()
+    want = {'silent': 'RINGTONE silent', 'file': f'RINGTONE file://{f}', 'no-such': None}[sound]
+    (fbox.td / 'local.rc').write_text(f"alarm.clock = fossify\nalarm.sound = {f if sound == 'file' else sound}\n")
+    fbox.alarms('test')
+    [call] = fbox.calls('am')
+    assert want in call if want else 'RINGTONE' not in call
+
+
+def test_fossify_from_the_hook(box):
+    (box.td / 'local.rc').write_text('alarm.clock = fossify\n')
+    box.task('add', 'x', f'alarm:{soon(hours=3).isoformat()}')
+    for _ in range(100):
+        if box.calls('am'):
+            break
+        time.sleep(0.1)
+    assert len(box.calls('am')) == 1 and not box.calls('systemd-run')

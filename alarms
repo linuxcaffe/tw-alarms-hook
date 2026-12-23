@@ -58,10 +58,10 @@ def settings():
 
 
 def clock(cfg):
-    """Which clock this station uses: 'desktop', or None for no alarms here."""
+    """Which clock this station uses: 'desktop', 'fossify', or None for no alarms here."""
     import shutil
     name = cfg.get('clock') or ('desktop' if shutil.which('systemd-run') else 'off')
-    return 'desktop' if name == 'desktop' else None
+    return name if name in ('desktop', 'fossify') else None
 
 
 # ── Time: Taskwarrior does the reading ───────────────────────────────────────
@@ -242,9 +242,11 @@ def hook(new, old=None, argv=()):
         if template and note and DATE.fullmatch(new['alarm']) and (new.get('due') or new.get('scheduled')):
             new['alarm'] = as_offset(new, new['alarm'])
             note = f"alarm at {new['alarm']}, for each one"
-        if template and new.get('type') != 'chain' and not new.get('runtil'):
-            note = (note + '; ' if note else '') + ("the next one's alarm waits until this one is done; "
-                                                    "with until:due+20h, say, it doesn't")
+    if (template and new.get('type') != 'chain' and not new.get('runtil')
+            and (new['alarm'] != old.get('alarm') or old.get('runtil'))):
+        note = (note + '\n' if note else '') + (
+            "WARNING: if one of these isn't done, the next one has no alarm. To have one every time, "
+            "let them expire: until:due+20h")
     # A new instance is recurrence's work, never refused. An edit that touches none of these
     # dates isn't stopped by a clash that was already there.
     fields = ('alarm', 'due', 'scheduled', 'wait', 'until', 'start', 'rwait', 'rscheduled', 'runtil')
@@ -287,11 +289,12 @@ class State:
         os.makedirs(STATE_DIR, exist_ok=True)
         self.lock = open(os.path.join(STATE_DIR, 'lock'), 'w')
         fcntl.flock(self.lock, fcntl.LOCK_EX)
-        self.set, self.timer, self.refs = {}, None, []
+        self.set, self.timer, self.refs, self.handed = {}, None, [], {}
         try:
             with open(STATE) as f:
                 saved = json.load(f)
             self.set, self.timer = saved['set'], saved['timer']
+            self.handed = saved.get('handed', {})
         except (OSError, ValueError, KeyError):
             pass
         return self
@@ -299,7 +302,8 @@ class State:
     def __exit__(self, failed, *_):
         if not failed:
             with open(STATE + '.new', 'w') as f:
-                json.dump({'set': self.set, 'timer': self.timer, 'refs': self.refs}, f, indent=1)
+                json.dump({'set': self.set, 'timer': self.timer, 'refs': self.refs, 'handed': self.handed},
+                          f, indent=1)
             os.replace(STATE + '.new', STATE)
         self.lock.close()
 
@@ -380,6 +384,8 @@ def show(t, when, cfg):
     if t.get('due'):
         due = datetime.strptime(t['due'] + '+0000', '%Y%m%dT%H%M%SZ%z').astimezone()
         body += f'\ndue {due:%a %d %b %H:%M}'
+    if t.get('rtemplate') and not t.get('until'):
+        body += '\nno alarm for the next one until this is done'
     body = body.replace('&', '&amp;').replace('<', '&lt;')
     r = run('notify-send', '--urgency=critical', '--icon=appointment-soon', '--app-name=tw-alarms',
             '--', t['description'], body)
@@ -395,11 +401,89 @@ def play(cfg):
         subprocess.run(['paplay', path], stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60)
 
 
+# ── Fossify Clock on Android, from Termux: it does the waiting and the ringing ──
+
+ANDROID_SOUNDS = ('/system/media/audio/alarms', '/product/media/audio/alarms')
+EXTRA = 'android.intent.extra.alarm.'
+PAUSE = float(os.environ.get('ALARMS_PAUSE', 1.5))  # one request at a time: the clock's window is reused
+
+
+def am(*args):
+    r = run('am', 'start', *args)
+    if r.returncode or 'Error' in r.stdout + r.stderr:
+        raise RuntimeError(f'am: {(r.stdout + r.stderr).strip()[-200:]}')
+    time.sleep(PAUSE)
+
+
+def android_sound(name):
+    """The ringtone to ask for, or None for the phone's own. Checked here: Fossify only vibrates when
+    it can't open a file."""
+    if not name or name == 'silent':
+        return name or None
+    paths = [os.path.expanduser(name)] + [f'{d}/{name}{e}' for d in ANDROID_SOUNDS for e in ('', '.ogg', '.mp3')]
+    return next((f'file://{p}' for p in paths if os.path.isabs(p) and os.path.isfile(p)), None)
+
+
+def fossify_set(label, minute, cfg):
+    when = datetime.fromtimestamp(minute)
+    sound = android_sound(cfg.get('sound'))
+    am('-a', 'android.intent.action.SET_ALARM', '-p', 'org.fossify.clock',
+       '--ei', EXTRA + 'HOUR', str(when.hour), '--ei', EXTRA + 'MINUTES', str(when.minute),
+       '--es', EXTRA + 'MESSAGE', label, '--ez', EXTRA + 'SKIP_UI', 'true',
+       *(('--es', EXTRA + 'RINGTONE', sound) if sound else ()))
+
+
+def fossify_cancel(tag):
+    # By name, because its public filter takes only id: links; labels match by "contains"
+    am('-n', 'org.fossify.clock/org.fossify.clock.activities.SplashActivity',
+       '-a', 'android.intent.action.DISMISS_ALARM',
+       '--es', EXTRA + 'SEARCH_MODE', 'android.label', '--es', EXTRA + 'MESSAGE', tag)
+
+
+def fossify_sync(state, found, cfg):
+    """Bring Fossify in line. It takes an hour and a minute, no date, so only what rings within a day
+    is handed over; it can't be read back, so state.handed is the record: {uuid: [time, minute, tag]}."""
+    now = int(time.time())
+    for u, (when, minute, tag) in list(state.handed.items()):
+        if minute <= now:
+            del state.handed[u]              # it has rung
+        elif state.set.get(u) != when:
+            fossify_cancel(tag)
+            del state.handed[u]
+    for t in found:
+        u, when = t['uuid'], state.set.get(t['uuid'])
+        if when is None or u in state.handed or when > now + 86400 - 300:
+            continue
+        # Whole minutes, never early; the current minute would mean tomorrow
+        minute = -(-max(when, int(time.time()) + 15) // 60) * 60
+        tag = f'[{u[:8]} {datetime.fromtimestamp(minute):%H:%M}]'
+        fossify_set(f"{t['description']} {tag}", minute, cfg)
+        state.handed[u] = [when, minute, tag]
+
+
+def fossify_ring(cfg):
+    with State() as s:
+        found = tasks()
+        s.refresh(found, int(time.time()))
+        s.set = {u: w for u, w in s.set.items() if w > time.time()}  # the clock rings, not us
+        try:
+            fossify_sync(s, found, cfg)
+        except Exception as e:  # keep the record of what did go through
+            print(f'alarms: {e}', file=sys.stderr)
+            return 1
+    return 0
+
+
 # ── Commands ─────────────────────────────────────────────────────────────────
 
 def arm():
     cfg = settings()
     if not clock(cfg):
+        return 0
+    if clock(cfg) == 'fossify':  # takes seconds: don't keep the command waiting
+        import subprocess
+        subprocess.Popen([sys.executable, os.path.realpath(__file__), 'ring'], stdin=subprocess.DEVNULL,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
         return 0
     with State() as s:
         now = int(time.time())
@@ -419,6 +503,8 @@ def ring():
         spawn()
     except Exception as e:  # what is already set still rings
         print(f'alarms: {e}', file=sys.stderr)
+    if clock(cfg) == 'fossify':
+        return fossify_ring(cfg)
     with State() as s:
         now = int(time.time())
         found = {t['uuid']: t for t in tasks()}
@@ -447,6 +533,11 @@ def ring():
 
 def test():
     cfg = settings()
+    if clock(cfg) == 'fossify':
+        minute = (int(time.time()) + 75) // 60 * 60
+        fossify_set('tw-alarms test', minute, cfg)
+        print(f'Fossify Clock should ring at {datetime.fromtimestamp(minute):%H:%M}.')
+        return 0
     ok = show({'description': 'tw-alarms test'}, int(time.time()), cfg)
     play(cfg)
     return 0 if ok else 1
