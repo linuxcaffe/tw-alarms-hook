@@ -483,6 +483,7 @@ def test_fossify_never_early_nor_the_current_minute(fbox):
     fbox.alarms('ring')
     when, minute, _ = list(fbox.state['handed'].values())[0]
     assert minute >= when and minute % 60 == 0 and minute > time.time()
+    assert f'{datetime.fromtimestamp(minute):%H:%M}' in fbox.alarms().stdout
 
 
 def test_fossify_failure_is_tried_again(fbox):

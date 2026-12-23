@@ -548,7 +548,7 @@ def listing():
     if not clock(cfg):
         print('alarms are off on this station (alarm.clock)')
     with State() as s:
-        have = dict(s.set)
+        have, handed = dict(s.set), dict(s.handed)
     now = time.time()
     rows = []
     for t in tasks():
@@ -561,6 +561,8 @@ def listing():
             state = 'not set yet'
         else:
             continue
+        if handed.get(t['uuid'], [None])[0] == w and w:
+            w = handed[t['uuid']][1]  # the whole minute the phone rings at
         rows.append((w or 0, t, state))
     if not rows:
         print('No alarms coming up.')
