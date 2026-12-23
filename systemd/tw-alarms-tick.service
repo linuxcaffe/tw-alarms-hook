@@ -1,7 +1,0 @@
-[Unit]
-Description=Ring due Taskwarrior alarms and set the next timer (tw-alarms)
-
-[Service]
-Type=oneshot
-Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
-ExecStart=%h/.task/scripts/alarms ring

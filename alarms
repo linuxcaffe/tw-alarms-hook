@@ -5,6 +5,8 @@
   alarms arm          bring the timer in line with the tasks (the on-exit hook runs this)
   alarms ring         ring what is due, then set the next timer (the timers run this)
   alarms test         make the noise now, for no task
+  alarms setup        start the regular check on this station (the installer runs this)
+  alarms setup fossify | desktop | off    the same, choosing who rings here (local.rc)
 
 The hooks load this file as a module: hook() turns what was typed into what is stored.
 """
@@ -271,7 +273,7 @@ def spawn():
     r = task('status:recurring', 'alarm.any:', 'export')
     templates = {t['uuid'] for t in json.loads(r.stdout or '[]')} if not r.returncode else set()
     if templates:
-        now = datetime.utcnow().strftime('%Y%m%dT%H%M%SZ')
+        now = time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())
         if templates - {t.get('rtemplate') for t in tasks() if t.get('until', '9') > now}:
             import subprocess
             subprocess.run(['task', 'rc.verbose=nothing', 'rc.confirmation=no', 'rc.context=none', 'ids'],
@@ -462,6 +464,10 @@ def fossify_sync(state, found, cfg):
 
 
 def fossify_ring(cfg):
+    try:
+        keep_job()
+    except Exception as e:  # the alarms themselves don't need it
+        print(f'alarms: {e}', file=sys.stderr)
     with State() as s:
         found = tasks()
         s.refresh(found, int(time.time()))
@@ -472,6 +478,123 @@ def fossify_ring(cfg):
             print(f'alarms: {e}', file=sys.stderr)
             return 1
     return 0
+
+
+# ── The regular check: what no hook sees (a reboot, a sync, an expired instance) ──
+
+HOME = os.path.expanduser('~')
+UNITS = os.path.join(HOME, '.config/systemd/user')
+TICK = 'tw-alarms-tick'
+SERVICE = """[Unit]
+Description=Ring due Taskwarrior alarms and set the next timer (tw-alarms)
+
+[Service]
+Type=oneshot
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+Environment=TW_TASK_DIR={task_dir}
+ExecStart="{script}" ring
+"""
+TIMER = """[Unit]
+Description=Every 10 minutes: pick up alarms no hook saw (tw-alarms)
+
+[Timer]
+OnStartupSec=1min
+OnActiveSec=1min
+OnUnitActiveSec=10min
+
+[Install]
+WantedBy=timers.target
+"""
+JOB = os.path.join(HOME, '.termux/alarms-job')
+JOB_ID = 7303
+JOB_TEXT = """#!{prefix}/bin/sh
+# alarms-job: what Termux's job scheduler runs every 15 minutes (tw-alarms, `alarms setup`).
+# It starts with a bare environment; without termux-exec the hooks' #!/usr/bin/env fails.
+export PATH="{prefix}/bin:$PATH" TW_TASK_DIR="{task_dir}"
+[ -f "{prefix}/lib/libtermux-exec.so" ] && export LD_PRELOAD="{prefix}/lib/libtermux-exec.so"
+exec "{prefix}/bin/python3" "{script}" ring
+"""
+
+
+def write(path, text, mode=0o644):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, 'w') as f:
+        f.write(text)
+    os.chmod(path, mode)
+
+
+def must(*cmd):
+    r = run(*cmd)
+    if r.returncode:
+        raise RuntimeError(f"{' '.join(cmd[:4])}: {(r.stderr or r.stdout).strip()[-200:]}")
+    return r.stdout
+
+
+def keep_job():
+    """Schedule the job if it isn't there. Android drops one now and then, 'persisted' or not (m-sync's
+    went on 2026-11-07 and nobody noticed), so every run looks."""
+    if os.path.isfile(JOB) and f'Job {JOB_ID}:' not in must('termux-job-scheduler', '--pending'):
+        must('termux-job-scheduler', '--job-id', str(JOB_ID), '--script', JOB,
+             '--period-ms', '900000', '--network', 'none', '--persisted', 'true')
+
+
+def tick_on(name):
+    script = os.path.join(TASK_DIR, 'scripts', 'alarms')
+    if name == 'desktop':
+        write(f'{UNITS}/{TICK}.service', SERVICE.format(script=script, task_dir=TASK_DIR))
+        write(f'{UNITS}/{TICK}.timer', TIMER)
+        must('systemctl', '--user', 'daemon-reload')
+        must('systemctl', '--user', 'enable', '--now', TICK + '.timer')
+    else:
+        write(JOB, JOB_TEXT.format(prefix=os.environ.get('PREFIX', '/data/data/com.termux/files/usr'),
+                                   script=script, task_dir=TASK_DIR), 0o755)
+        keep_job()
+
+
+def tick_off():
+    if os.path.isfile(f'{UNITS}/{TICK}.timer'):
+        run('systemctl', '--user', 'disable', '--now', TICK + '.timer')
+        for kind in ('timer', 'service'):
+            if os.path.isfile(f'{UNITS}/{TICK}.{kind}'):
+                os.remove(f'{UNITS}/{TICK}.{kind}')
+        run('systemctl', '--user', 'daemon-reload')
+    if os.path.isfile(JOB):
+        os.remove(JOB)
+        run('termux-job-scheduler', '--cancel', '--job-id', str(JOB_ID))
+
+
+def choose(name):
+    """alarm.clock = name in local.rc, in place if it's there."""
+    path = os.path.join(TASK_DIR, 'local.rc')
+    lines = open(path).read().splitlines() if os.path.isfile(path) else []
+    keep = [l for l in lines if l.split('#', 1)[0].partition('=')[0].strip() != 'alarm.clock']
+    with open(path, 'w') as f:
+        f.write('\n'.join(keep + ['alarm.clock = ' + name]) + '\n')
+
+
+def setup(name=None):
+    """name: who rings here, or None for what local.rc says; 'stop' (the installer's remove) takes
+    the check and the timers away without changing local.rc."""
+    if name and name != 'stop':
+        choose(name)
+    name = None if name == 'stop' else clock(settings())
+    tick_off()
+    with State() as s:  # what the old clock was going to ring; set again below
+        if s.timer:
+            run('systemctl', '--user', 'stop', f'{unit()}-{s.timer}.timer')
+            s.timer = None
+        if name != 'fossify':
+            for u, (_, minute, tag) in list(s.handed.items()):
+                if minute > time.time():
+                    fossify_cancel(tag)
+                del s.handed[u]
+    if not name:
+        print('alarms: off on this station')
+        return 0
+    tick_on(name)
+    code = ring()
+    print(f"alarms: on, {'the desktop' if name == 'desktop' else 'Fossify Clock'} rings on this station")
+    return code
 
 
 # ── Commands ─────────────────────────────────────────────────────────────────
@@ -574,7 +697,7 @@ def listing():
 
 
 def main(argv):
-    commands = {'list': listing, 'arm': arm, 'ring': ring, 'test': test}
+    commands = {'list': listing, 'arm': arm, 'ring': ring, 'test': test, 'setup': setup}
     name = argv[0] if argv else 'list'
     if name in ('-h', '--help', 'help'):
         print(__doc__.strip())
@@ -582,11 +705,12 @@ def main(argv):
     if name == '--version':
         print(VERSION)
         return 0
-    if name not in commands or len(argv) > 1:
+    choice = argv[1:]
+    if name not in commands or (choice and (name != 'setup' or choice[1:] or choice[0] not in ('desktop', 'fossify', 'off', 'stop'))):
         print(__doc__.strip(), file=sys.stderr)
         return 2
     try:
-        return commands[name]()
+        return commands[name](*choice)
     except Exception as e:
         print(f'alarms: {e}', file=sys.stderr)
         return 1

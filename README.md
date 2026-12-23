@@ -1,5 +1,5 @@
-- Project: https://github.com/linuxcaffe/tw-alarms-hook
-- Issues:  https://github.com/linuxcaffe/tw-alarms-hook/issues
+- Project: https://github.com/linuxcaffe/tw-alarms
+- Issues:  https://github.com/linuxcaffe/tw-alarms/issues
 
 # tw-alarms
 
@@ -37,6 +37,17 @@ An alarm must ring while the task is visible: one before `wait` or after `until`
 a change to a date that would leave the alarm there. One gap: when *another* task's date moves, the
 alarms that follow it move too, unchecked.
 
+## Install
+
+`tw -I alarms`, with [awesome-taskwarrior](https://github.com/linuxcaffe/awesome-taskwarrior), or
+`bash alarms.install`. Then `alarms test` should make a noise.
+
+**A phone** that shares `~/.task` (gittw) gets the files by sync. It needs Termux with Termux:API,
+[Fossify Clock](https://github.com/FossifyOrg/Clock), and once: `alarms setup fossify`. If the phone
+runs only chosen hooks (`mobilize hooks --set`), add `zz-alarms` to them.
+
+Removing keeps `alarm.rc`, so your settings and the field survive.
+
 ## Recurring tasks
 
 Made for [recurrence-overhaul](https://github.com/linuxcaffe/tw-recurrence_overhaul-hook). Each
@@ -49,7 +60,8 @@ desktop notification says it again.
 
 ## The `alarms` command
 
-`alarms` lists what's coming, `alarms test` makes the noise. `alarms arm` and `alarms ring` are for the
+`alarms` lists what's coming, `alarms test` makes the noise, `alarms setup desktop`, `fossify` or `off`
+chooses who rings on this machine. `alarms arm` and `alarms ring` are for the
 hook and the timers.
 
 ## Settings
@@ -69,14 +81,15 @@ In `~/.task/config/alarm.rc`; a line in `~/.task/local.rc` wins, for one machine
 **On Android,** Fossify Clock does the waiting and the ringing (`alarm.clock = fossify` in the phone's
 `local.rc`). It takes an hour and a minute but no date, so alarms are handed over up to a day ahead, and
 cancelled again if the task is done or its alarm moves. They ring on the whole minute, never early.
-`alarm.sound = Ripple` names one of the phone's own alarm sounds.
+`alarm.sound = Ripple` names one of the phone's own alarm sounds. The regular check is a Termux job, every
+15 minutes at best. Android may drop it, so each run puts it back if it's gone.
 
 The list of set alarms is per machine: `~/.local/state/tw-alarms/state.json`.
 
 ## Limits
 
 - A sleeping computer rings when it wakes; the notification then says what time it was set for.
-- An alarm synced in from another machine is seen at the next tick, up to 10 minutes later. If its time
+- An alarm synced in from another machine is seen at the next check, up to 10 minutes later (15 or more on a phone). If its time
   has already passed by then, it doesn't ring here.
 - `alarm` is text to Taskwarrior: `alarm.before:tomorrow` doesn't work, `alarms` lists them in order.
 - With `verbose=nothing`, Taskwarrior hides what the hooks say, but a refused alarm is still refused.

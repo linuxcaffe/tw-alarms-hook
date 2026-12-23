@@ -24,7 +24,7 @@ class Box:
         for d in ('hooks', 'config', 'scripts'):
             (td / d).mkdir(parents=True)
         (tmp / 'bin').mkdir()
-        for name in ('systemd-run', 'systemctl', 'notify-send', 'paplay', 'am'):
+        for name in ('systemd-run', 'systemctl', 'notify-send', 'paplay', 'am', 'termux-job-scheduler'):
             p = tmp / 'bin' / name
             p.write_text(FAKE)
             p.chmod(0o755)
@@ -37,7 +37,8 @@ class Box:
                                f'recurrence=no\nuda.rtemplate.type=string\n'
                                f'include {td}/config/alarm.rc\n')
         self.env = {k: v for k, v in os.environ.items() if not k.startswith(('TW_', 'TASK'))}
-        self.env.update(TW_TASK_DIR=str(td), TASKRC=str(td / 'rc'), XDG_STATE_HOME=str(tmp / 'state'), ALARMS_PAUSE='0',
+        (tmp / 'home').mkdir()
+        self.env.update(HOME=str(tmp / 'home'), TW_TASK_DIR=str(td), TASKRC=str(td / 'rc'), XDG_STATE_HOME=str(tmp / 'state'), ALARMS_PAUSE='0',
                         FAKE_LOG=str(self.log), PATH=f"{tmp / 'bin'}:{os.environ['PATH']}")
         self.td = td
 
@@ -514,3 +515,109 @@ def test_fossify_from_the_hook(box):
             break
         time.sleep(0.1)
     assert len(box.calls('am')) == 1 and not box.calls('systemd-run')
+
+
+# Setting up a station
+
+def test_setup_desktop_and_stop(box):
+    units = box.dir / 'home/.config/systemd/user'
+    box.task('add', 'x', f'alarm:{day(2)}T10:00')
+    r = box.alarms('setup')
+    assert r.returncode == 0 and 'the desktop rings' in r.stdout
+    assert f'"{box.td}/scripts/alarms" ring' in (units / 'tw-alarms-tick.service').read_text()
+    assert any('enable --now tw-alarms-tick.timer' in c for c in box.calls('systemctl'))
+    assert len(box.state['set']) == 1 and box.state['timer']
+    assert box.alarms('setup', 'stop').returncode == 0
+    assert not list(units.iterdir()) and box.state['timer'] is None and len(box.state['set']) == 1
+    assert not (box.td / 'local.rc').exists()
+
+
+def test_setup_fossify_schedules_the_job_and_puts_it_back(box):
+    (box.td / 'local.rc').write_text('gittw.device = s5\nalarm.clock = off   # for now\nalarm.sound = Ripple\n')
+    assert box.alarms('setup', 'fossify').returncode == 0
+    assert (box.td / 'local.rc').read_text() == 'gittw.device = s5\nalarm.sound = Ripple\nalarm.clock = fossify\n'
+    job = box.dir / 'home/.termux/alarms-job'
+    assert os.access(job, os.X_OK) and subprocess.run(['sh', '-n', job]).returncode == 0
+    box.log.unlink()
+    box.alarms('ring')          # the fake never lists a job, as if Android had dropped it
+    assert any('--job-id 7303 --script' in c for c in box.calls('termux-job-scheduler'))
+    fake = box.dir / 'bin/termux-job-scheduler'
+    fake.write_text(FAKE.replace('exit 0', 'echo "Pending Job 7303: x (periodic: 900000ms)"'))
+    box.log.unlink()
+    box.alarms('ring')
+    assert box.calls('termux-job-scheduler') == ['termux-job-scheduler --pending']
+
+
+def test_setup_off_cancels_on_the_phone(box):
+    box.alarms('setup', 'fossify')
+    box.task('rc.hooks=off', 'add', 'x', f'alarm:{soon(hours=3).isoformat()}')
+    box.alarms('ring')
+    assert box.alarms('setup', 'off').returncode == 0
+    assert 'DISMISS_ALARM' in box.calls('am')[-1] and box.state['handed'] == {}
+    assert not (box.dir / 'home/.termux/alarms-job').exists()
+
+
+@pytest.mark.parametrize('args', [('setup', 'loud'), ('list', 'x'), ('nonsense',)])
+def test_usage(box, args):
+    assert box.alarms(*args).returncode == 2
+
+
+# The installer, from this folder (a fake curl)
+
+@pytest.fixture
+def ibox(box):
+    home = box.dir / 'home'
+    curl = box.dir / 'bin/curl'
+    curl.write_text(f'#!/bin/sh\n[ -e "$FAKE_LOG.no-net" ] && [ "${{2##*/}}" = README.md ] && exit 22\ncp "{REPO}/${{2##*/}}" "$4"\n')
+    curl.chmod(0o755)
+    for k in ('TW_TASK_DIR', 'TASKRC'):
+        del box.env[k]
+    (home / '.task/config').mkdir(parents=True)
+    (home / '.taskrc').write_text('data.location=~/.task\nconfirmation=no\ninclude ~/.task/config/included.rc\n')
+    (home / '.task/config/included.rc').write_text('# included\n')
+    box.home, box.td = home, home / '.task'
+    return box
+
+
+def installer(box, what):
+    return box.sh('bash', str(REPO / 'alarms.install'), what)
+
+
+def test_install_use_update_remove(ibox):
+    r = installer(ibox, 'install')
+    assert r.returncode == 0, r.stdout + r.stderr
+    inc = ibox.td / 'config/included.rc'
+    assert inc.read_text().count('include ~/.task/config/alarm.rc') == 1
+    assert 'alarms: alarm Fri' in ibox.task('add', 'Tea', 'alarm:fri+15h')
+    was = ibox.state
+    assert was['timer'] and 'Tea' in ibox.alarms().stdout
+
+    # tw -u: remove, install; the user's settings and the alarms survive
+    rc = ibox.td / 'config/alarm.rc'
+    rc.write_text(rc.read_text() + 'alarm.sound = silent\n')
+    assert installer(ibox, 'remove').returncode == 0
+    assert not list((ibox.td / 'hooks').iterdir()) and not (ibox.td / 'scripts/alarms').exists()
+    assert ibox.task('list')                                   # task still starts
+    assert installer(ibox, 'install').returncode == 0
+    assert 'alarm.sound = silent' in rc.read_text() and (ibox.td / 'config/alarm.rc.new').exists()
+    assert ibox.state == was and inc.read_text().count('alarm.rc') == 1
+    manifest = (ibox.td / 'config/.tw_manifest').read_text().splitlines()
+    assert len(manifest) == 6 and all(Path(l.split('|')[2]).is_file() for l in manifest)
+
+    installer(ibox, 'remove')
+    assert (ibox.td / 'config/.tw_manifest').read_text() == '' == (ibox.td / 'config/.tw_wrappers').read_text()
+
+
+def test_a_failed_download_installs_nothing(ibox):
+    Path(f'{ibox.log}.no-net').touch()
+    assert installer(ibox, 'install').returncode != 0
+    assert not (ibox.td / 'config/alarm.rc').exists() and not (ibox.td / 'config/.tw_manifest').exists()
+
+
+def test_meta_matches_the_files():
+    meta = dict(l.split('=', 1) for l in (REPO / 'alarms.meta').read_text().splitlines() if '=' in l and l[0] != '#')
+    import hashlib
+    sums = [hashlib.sha256((REPO / f.split(':')[0]).read_bytes()).hexdigest() for f in meta['files'].split(',')]
+    assert meta['checksums'].split(',') == sums
+    assert f"VERSION=\"{meta['version']}\"" in (REPO / 'alarms.install').read_text()
+    assert f"VERSION = '{meta['version']}'" in (REPO / 'alarms').read_text()

@@ -1,9 +1,0 @@
-[Unit]
-Description=Every 10 minutes: pick up alarms no hook saw (after a reboot or a sync)
-
-[Timer]
-OnStartupSec=1min
-OnUnitActiveSec=10min
-
-[Install]
-WantedBy=timers.target
