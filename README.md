@@ -39,7 +39,7 @@ alarms that follow it move too, unchecked.
 
 ## After it rang
 
-Once its time has passed, `alarm:` becomes `rang` and its indicator in reports changes from ⏰ to ✓ (Taskwarrior
+Once its time has passed, `alarm:` becomes `rang` and its indicator in reports changes from ⏰ to 🕘 (Taskwarrior
 2.7; 2.6 shows ⏰ for both). It means the time has passed, not that you dismissed it: the clocks don't tell.
 A desktop marks it as it rings, a phone at its next check, so within about 15 minutes.
 
@@ -47,7 +47,7 @@ What the alarm was is kept in `alarmed:`. Move the date it counts from, and it's
 `task 12 modify due:tomorrow+9h` sets it again. A new `alarm:` replaces it, and `alarm:` clears both.
 
 Coming from 0.1.0, `tw -u` keeps your `alarm.rc`: copy the three `uda.` lines on `rang` and `alarmed` from
-`alarm.rc.new` beside it, or the ✓ doesn't show (the rest works without).
+`alarm.rc.new` beside it, or the 🕘 doesn't show (the rest works without).
 
 The mark is an ordinary change made in the background, so it can be the first thing `task undo` offers.
 

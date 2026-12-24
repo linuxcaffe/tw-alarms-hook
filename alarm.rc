@@ -7,7 +7,7 @@ uda.alarm.indicator = ⏰
 
 # Once its time has passed, an alarm becomes alarm:rang, with its own indicator (Taskwarrior 2.7; 2.6 shows
 # the one above). What it was is kept in alarmed:, and comes back when you move the date.
-uda.alarm.rang.indicator = ✓
+uda.alarm.rang.indicator = 🕘
 uda.alarmed.type  = string
 uda.alarmed.label = Alarm was
 
