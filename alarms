@@ -95,6 +95,7 @@ STATE = os.path.join(STATE_DIR, 'state.json')
 SOUNDS = '/usr/share/sounds/freedesktop/stereo'
 DEFAULT_SOUND = 'alarm-clock-elapsed'
 PLAYS = 3
+RANG = 'rang'  # alarm: once its time has passed; what it was is kept in alarmed:, for when the date moves
 
 # The dates an offset can count from: these, or any date field the task has (edate). With a task in
 # front (2.due, 1a2b3c4d.due), another task's.
@@ -266,6 +267,27 @@ def alarm_time(t):
         return None
 
 
+def before_it_rang(t):
+    """t as it was before its alarm rang, or None if that isn't known."""
+    was = t.get('alarmed', '')
+    if t.get('alarm') != RANG or not was:
+        return None
+    return {**{k: v for k, v in t.items() if k != 'alarmed'}, 'alarm': was.removesuffix('+0s')}
+
+
+def comes_back(t, now):
+    """The time an alarm that rang will ring again, because its date moved ahead; or None."""
+    was = before_it_rang(t)
+    when = was and alarm_time(was)
+    if not when or when <= now:
+        return None
+    try:
+        visible(was)
+    except Refused:
+        return None
+    return when
+
+
 def visible(t):
     """Raise Refused if t's alarm would ring while the task is hidden: before wait, after until.
     A recurring template has those as offsets (rwait, runtil), so it is judged by its first instance."""
@@ -307,6 +329,20 @@ def hook(new, old=None, argv=()):
     bare = typed(argv)
     if bare:
         new['alarm'] = bare
+    if new.get('alarm') == RANG and new.get('status') in ('pending', 'waiting', 'recurring'):
+        if old and old.get('alarm') != RANG:
+            raise Refused(f"'{RANG}' is set once an alarm's time has passed; to clear it, use alarm:")
+        when = comes_back(new, time.time())
+        if when:
+            new.update(before_it_rang(new))
+            new.pop('alarmed')
+            return f"alarm {datetime.fromtimestamp(when):%a %d %b %Y %H:%M}, again"
+        if not old:  # a copy of a task whose alarm rang: that one's, not this one's
+            new.pop('alarm')
+            new.pop('alarmed', None)
+        return None
+    if new.get('alarm') != RANG:
+        new.pop('alarmed', None)
     if not new.get('alarm'):
         return None
     if new['alarm'] != old.get('alarm'):
@@ -335,6 +371,34 @@ def tasks():
     if r.returncode:
         raise RuntimeError(f'task export failed: {(r.stderr or r.stdout).strip()[-200:]}')
     return [t for t in json.loads(r.stdout or '[]') if t.get('alarm')]
+
+
+def put(uuid, *change):
+    """Write to a task from the background: hooks off, and with the field an older alarm.rc lacks."""
+    r = task('rc.recurrence.confirmation=no', 'rc.uda.alarmed.type=string', uuid, 'modify', *change)
+    if r.returncode:
+        raise RuntimeError(f'task modify failed: {(r.stderr or r.stdout).strip()[-200:]}')
+
+
+def bring_back(found, now):
+    """Alarms that rang and whose date moved ahead without the on-modify hook seeing it: another
+    task's date, or a sync. Not within two minutes: stations' clocks differ. True if there were any."""
+    back = [t for t in found if comes_back(t, now + 120)]
+    for t in back:
+        put(t['uuid'], 'alarm:' + t['alarmed'], 'alarmed:')
+    return bool(back)
+
+
+def mark(now, rang=(), still=()):
+    """alarm:rang for the tasks in rang, and for every alarm that passed over a minute before now (a
+    younger one may be ringing in another process), except those in still, yet to ring here.
+    Read afresh, so an alarm changed a moment ago isn't overwritten."""
+    for t in tasks():
+        when = None if t['uuid'] in still else alarm_time(t)
+        if when is not None and when <= now - (0 if t['uuid'] in rang else 60):
+            was = t['alarm']
+            # Taskwarrior would replace a date's bare name by the date itself
+            put(t['uuid'], 'alarm:' + RANG, f"alarmed:{was}{'+0s' if BARE.fullmatch(was) else ''}")
 
 
 def spawn():
@@ -384,9 +448,10 @@ class State:
         was already past when it was first seen is never set: an edit doesn't set off old alarms."""
         found = list(found)
         times = {t['uuid']: alarm_time(t) for t in found}
+        values = [t.get('alarmed', '') if t['alarm'] == RANG else t['alarm'] for t in found]
         # Tasks others count from: the on-exit hook looks for these too
-        self.refs = sorted({m[1] for t in found
-                            if (m := OFFSET.fullmatch(t['alarm']) or BARE.fullmatch(t['alarm'])) and m[1]})
+        self.refs = sorted({m[1] for v in values
+                            if (m := OFFSET.fullmatch(v) or BARE.fullmatch(v)) and m[1]})
         self.set = {u: w for u, w in times.items()
                     if w is not None and (w > now or self.set.get(u) == w)}
 
@@ -516,9 +581,10 @@ def fossify_sync(state, found, cfg):
     """Bring Fossify in line. It takes an hour and a minute, no date, so only what rings within a day
     is handed over; it can't be read back, so state.handed is the record: {uuid: [time, minute, tag]}."""
     now = int(time.time())
+    rang = {t['uuid'] for t in found if t['alarm'] == RANG}
     for u, (when, minute, tag) in list(state.handed.items()):
-        if minute <= now:
-            del state.handed[u]              # it has rung
+        if minute <= now or u in rang:
+            del state.handed[u]              # it has rung, or another station was a few seconds ahead
         elif state.set.get(u) != when:
             fossify_cancel(tag)
             del state.handed[u]
@@ -540,6 +606,8 @@ def fossify_ring(cfg):
         print(f'alarms: {e}', file=sys.stderr)
     with State() as s:
         found = tasks()
+        if bring_back(found, time.time()):
+            found = tasks()
         s.refresh(found, int(time.time()))
         s.set = {u: w for u, w in s.set.items() if w > time.time()}  # the clock rings, not us
         try:
@@ -547,6 +615,7 @@ def fossify_ring(cfg):
         except Exception as e:  # keep the record of what did go through
             print(f'alarms: {e}', file=sys.stderr)
             return 1
+        mark(time.time(), still=s.handed)
     return 0
 
 
@@ -680,9 +749,10 @@ def arm():
         return 0
     with State() as s:
         now = int(time.time())
-        s.refresh(tasks(), now)
+        found = tasks()
+        s.refresh(found, now)
         set_timer(s, now)
-        due = any(w <= now for w in s.set.values())
+        due = any(w <= now for w in s.set.values()) or any(comes_back(t, now + 120) for t in found)
     if due:  # rings on its own, so the command that got us here doesn't wait for the noise
         start(f'{unit()}-now')
     return 0
@@ -700,6 +770,8 @@ def ring():
         return fossify_ring(cfg)
     with State() as s:
         now = int(time.time())
+        if bring_back(tasks(), now):
+            _refs.clear()
         found = {t['uuid']: t for t in tasks()}
         s.refresh(found.values(), now)
         due = sorted((w, u) for u, w in s.set.items() if w <= now)
@@ -719,6 +791,10 @@ def ring():
         with State() as s:
             for u, w in failed.items():
                 s.set.setdefault(u, w)
+    try:
+        mark(now, [u for _, u in due], failed)
+    except Exception as e:  # it did ring; the next check marks it
+        print(f'alarms: {e}', file=sys.stderr)
     if len(failed) < len(due):
         play(cfg)
     return 1 if failed else 0
@@ -745,6 +821,8 @@ def listing():
     now = time.time()
     rows = []
     for t in tasks():
+        if t['alarm'] == RANG:
+            continue
         w = alarm_time(t)
         if w is None:
             state = 'no date to count from'

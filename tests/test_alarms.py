@@ -562,6 +562,150 @@ def test_usage(box, args):
     assert box.alarms(*args).returncode == 2
 
 
+
+# After it rang
+
+def rung(box, *add):
+    """A task whose alarm has passed."""
+    box.task('add', 'x', *add)
+    assert box.alarms('ring').returncode == 0
+    return box.get()
+
+
+def stamp(**delta):
+    return (datetime.now().replace(microsecond=0) + timedelta(**delta)).isoformat()
+
+
+def test_marked_as_it_rings(box):
+    box.task('add', 'x', f'alarm:{day(2)}T10:00')
+    box.make_due()
+    was = box.get()['alarm']
+    assert box.alarms('ring').returncode == 0
+    t = box.get()
+    assert (t['alarm'], t['alarmed']) == ('rang', was)
+    assert 'No alarms coming up' in box.alarms().stdout
+    box.log.unlink()
+    assert box.alarms('ring').returncode == 0
+    assert not box.calls('notify-send') and box.get()['modified'] == t['modified']
+
+
+def test_not_marked_until_it_rang(box):
+    box.task('add', 'x', f'alarm:{day(2)}T10:00')
+    box.make_due()
+    Path(f'{box.log}.fail-notify-send').touch()
+    box.alarms('ring')
+    assert box.get()['alarm'] != 'rang'
+
+
+def test_one_that_just_came_due_is_left_for_its_own_ring(box):
+    box.sh('task', 'rc.hooks=off', 'add', 'x', f'alarm:{stamp(seconds=-20)}')
+    box.alarms('ring')
+    assert box.get()['alarm'] != 'rang'
+    box.sh('task', 'rc.hooks=off', '1', 'modify', f'alarm:{stamp(seconds=-70)}')
+    box.alarms('ring')
+    assert box.get()['alarm'] == 'rang' and not box.calls('notify-send')
+
+
+@pytest.mark.parametrize('typed,kept', [('due', 'due+0s'), ('due-1h', 'due-1h'), ('-15min', '-15min')])
+def test_moving_the_date_brings_it_back(box, typed, kept):
+    t = rung(box, f'due:{stamp(minutes=-5)}', f'alarm:{typed}')
+    assert (t['alarm'], t['alarmed']) == ('rang', kept)
+    box.task('1', 'modify', 'other text')
+    box.task('1', 'modify', f'due:{stamp(minutes=-3)}')          # still past: stays as it is
+    assert box.get()['alarm'] == 'rang'
+    assert 'again' in box.task('1', 'modify', f'due:{day(2)}T12:00')
+    t = box.get()
+    assert t['alarm'] == typed and 'alarmed' not in t
+    assert box.state['set'][t['uuid']]
+
+
+def test_not_back_where_the_task_is_hidden(box):
+    rung(box, f'due:{stamp(minutes=-5)}', 'alarm:due-1h')
+    box.task('1', 'modify', f'due:{day(3)}T12:00', f'wait:{day(3)}T11:30')
+    assert box.get()['alarm'] == 'rang'
+
+
+def test_a_new_alarm_or_none_forgets_the_old(box):
+    rung(box, f'due:{stamp(minutes=-5)}', 'alarm:due-1h')
+    box.task('1', 'modify', f'alarm:{day(2)}T10:00')
+    assert box.get()['alarm'] == f'{day(2)}T10:00:00' and 'alarmed' not in box.get()
+
+
+def test_cleared(box):
+    rung(box, f'due:{stamp(minutes=-5)}', 'alarm:due-1h')
+    box.task('1', 'modify', 'alarm:')
+    assert 'alarm' not in box.get() and 'alarmed' not in box.get()
+
+
+def test_rang_is_not_for_typing(box):
+    box.task('add', 'y', 'alarm:rang')
+    assert 'alarm' not in box.get()
+    box.task('add', 'x', f'alarm:{day(2)}T10:00')
+    assert 'use alarm:' in box.task('description:x', 'modify', 'alarm:rang', ok=False)
+
+
+def test_a_copy_doesnt_inherit_it(box):
+    rung(box, f'due:{stamp(minutes=-5)}', 'alarm:due-1h')
+    box.task('1', 'duplicate')
+    a, b = sorted((box.get(0), box.get(1)), key=lambda t: t['id'])
+    assert a['alarm'] == 'rang' and 'alarm' not in b and 'alarmed' not in b
+    box.task('1', 'duplicate', f'due:{day(2)}T12:00')
+    assert [t.get('alarm') for t in (box.get(i) for i in range(3))].count('due-1h') == 1
+
+
+def test_back_when_another_tasks_date_moves(box):
+    box.task('add', 'boss', f'due:{stamp(minutes=-5)}')
+    box.task('add', 'x', 'alarm:1.due-1min')
+    box.alarms('ring')
+    t = next(t for t in (box.get(0), box.get(1)) if 'alarmed' in t)
+    assert t['alarm'] == 'rang'
+    box.task('description:boss', 'modify', f'due:{day(2)}T12:00')
+    assert any(l.startswith('systemd-run') and '-now' in l for l in box.calls())      # the hook asks for a ring
+    assert box.alarms('ring').returncode == 0
+    t = next(u for u in (box.get(0), box.get(1)) if u['uuid'] == t['uuid'])
+    assert t['alarm'].endswith('.due-1min') and 'alarmed' not in t and box.state['set'][t['uuid']]
+
+
+def test_works_with_an_older_alarm_rc(box):
+    rc = box.td / 'config/alarm.rc'
+    rc.write_text(''.join(l for l in rc.read_text().splitlines(True) if 'alarmed.' not in l and 'rang.' not in l))
+    t = rung(box, f'due:{stamp(minutes=-5)}', 'alarm:due-1h')
+    assert (t['alarm'], t['alarmed'], t['description']) == ('rang', 'due-1h', 'x')
+    box.task('1', 'modify', f'due:{day(2)}T12:00')
+    assert box.get()['alarm'] == 'due-1h' and 'alarmed' not in box.get()
+
+
+def test_an_instance_of_built_in_recurrence_is_marked_alone(box):
+    box.task('add', 'x', f'due:{stamp(minutes=-5)}', 'recur:weekly', 'alarm:due')
+    box.sh('task', 'rc.recurrence=yes', 'list')
+    assert box.alarms('ring').returncode == 0
+    all_ = json.loads(box.sh('task', 'rc.hooks=off', 'rc.verbose=nothing', 'export').stdout)
+    assert [t['alarm'] for t in all_ if t['status'] == 'recurring'] != ['rang']
+    past = [t for t in all_ if t['status'] == 'pending' and local(t['due']) < datetime.now()]
+    assert past and all(t['alarm'] == 'rang' for t in past)
+
+
+def test_fossify_marked_at_the_next_check(fbox):
+    fbox.task('add', 'x', f'alarm:{stamp(minutes=30)}')
+    fbox.alarms('ring')
+    assert fbox.get()['alarm'] != 'rang'
+    u, past = fbox.get()['uuid'], datetime.fromisoformat(stamp(minutes=-5))
+    fbox.sh('task', 'rc.hooks=off', u, 'modify', f'alarm:{past.isoformat()}')
+    f = fbox.dir / 'state/tw-alarms/state.json'
+    f.write_text(json.dumps({'set': {u: int(past.timestamp())}, 'timer': None,
+                             'handed': {u: [int(past.timestamp()), int(past.timestamp()), '[t]']}}))
+    assert fbox.alarms('ring').returncode == 0
+    assert fbox.get()['alarm'] == 'rang' and not fbox.calls('notify-send')
+
+
+def test_fossify_isnt_silenced_by_a_station_a_few_seconds_ahead(fbox):
+    fbox.task('add', 'x', f'alarm:{stamp(minutes=30)}')
+    fbox.alarms('ring')
+    fbox.log.unlink()
+    fbox.sh('task', 'rc.hooks=off', '1', 'modify', 'alarm:rang', f'alarmed:{stamp(seconds=-1)}')
+    fbox.alarms('ring')
+    assert not any('DISMISS_ALARM' in l for l in fbox.calls('am'))
+
 # The installer, from this folder (a fake curl)
 
 @pytest.fixture

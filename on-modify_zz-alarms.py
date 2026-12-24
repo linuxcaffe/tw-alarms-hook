@@ -81,7 +81,7 @@ else:
 lines = sys.stdin.read().splitlines()
 raw = lines[1]
 args = next((a for a in sys.argv[1:] if a.startswith('args:')), '')
-if '"alarm"' not in raw and ' alarm:' not in args:  # the usual case: nothing imported
+if '"alarm' not in raw and ' alarm:' not in args:  # the usual case: nothing imported
     print(raw)
     sys.exit(0)
 

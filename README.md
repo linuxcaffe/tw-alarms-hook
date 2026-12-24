@@ -5,7 +5,7 @@
 
 Give a task an `alarm:` and your computer rings at that time, whether or not Taskwarrior is running.
 
-**Status: 0.1.0, not released.** Linux with systemd, and Android (Termux) with Fossify Clock
+**Status: 0.1.0.** Linux with systemd, and Android (Termux) with Fossify Clock
 (tried with 1.6.0 on Android 10).
 
 ```
@@ -36,6 +36,20 @@ does the alarm; if that task is deleted, the alarm is off.
 An alarm must ring while the task is visible: one before `wait` or after `until` is refused, and so is
 a change to a date that would leave the alarm there. One gap: when *another* task's date moves, the
 alarms that follow it move too, unchecked.
+
+## After it rang
+
+Once its time has passed, `alarm:` becomes `rang` and its indicator in reports changes from ⏰ to ✓ (Taskwarrior
+2.7; 2.6 shows ⏰ for both). It means the time has passed, not that you dismissed it: the clocks don't tell.
+A desktop marks it as it rings, a phone at its next check, so within about 15 minutes.
+
+What the alarm was is kept in `alarmed:`. Move the date it counts from, and it's back: with `alarm:due-1h`,
+`task 12 modify due:tomorrow+9h` sets it again. A new `alarm:` replaces it, and `alarm:` clears both.
+
+Coming from 0.1.0, `tw -u` keeps your `alarm.rc`: copy the three `uda.` lines on `rang` and `alarmed` from
+`alarm.rc.new` beside it, or the ✓ doesn't show (the rest works without).
+
+The mark is an ordinary change made in the background, so it can be the first thing `task undo` offers.
 
 ## Install
 
@@ -74,7 +88,7 @@ In `~/.task/config/alarm.rc`; a line in `~/.task/local.rc` wins, for one machine
 - **on-add, on-modify:** check the value and store it.
 - **on-exit:** when an alarm changed, set one systemd user timer for the first alarm ahead.
 - **That timer** runs `alarms ring`: a notification that stays until you close it, the sound three
-  times, and the next timer.
+  times, `alarm:rang` on the task, and the next timer.
 - **`tw-alarms-tick.timer`,** every 10 minutes: sets the timer again after a reboot, picks up tasks that
   came in by sync, makes a missing recurring instance, and retries an alarm that couldn't be shown.
 
