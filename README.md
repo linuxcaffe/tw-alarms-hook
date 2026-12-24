@@ -5,7 +5,7 @@
 
 Give a task an `alarm:` and your computer rings at that time, whether or not Taskwarrior is running.
 
-**Status: 0.1.0.** Linux with systemd, and Android (Termux) with Fossify Clock
+**Status: 0.2.0.** Linux with systemd, and Android (Termux) with Fossify Clock
 (tried with 1.6.0 on Android 10).
 
 ```
