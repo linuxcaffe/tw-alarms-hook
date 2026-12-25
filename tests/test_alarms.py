@@ -458,7 +458,77 @@ def test_fossify_set_once(fbox):
     assert fbox.alarms('ring').returncode == 0 and fbox.alarms('ring').returncode == 0
     [call] = fbox.calls('am')
     assert f'HOUR {at.hour} ' in call and f'MINUTES {at.minute} ' in call and 'SKIP_UI true' in call
-    assert f"Dentist [{fbox.get()['uuid'][:8]} {at:%H:%M}]" in call and 'RINGTONE' not in call
+    today = ' today' if at.date() == datetime.now().date() else ''
+    assert f"Dentist [{fbox.get()['uuid'][:8]} {at:%H:%M}{today}]" in call and 'RINGTONE' not in call
+
+
+def at_hour(box, hour):
+    """A time zone in which it is that hour now, so 'today' doesn't depend on when the tests run."""
+    box.env['TZ'] = f'XXX{datetime.utcnow().hour - hour}'
+
+
+def set_yesterday(box):
+    """Pretend the one alarm was handed over the evening before. Returns its old tag."""
+    f = box.dir / 'state/tw-alarms/state.json'
+    s = json.loads(f.read_text())
+    [h] = s['handed'].values()
+    assert h[2].endswith(' today]')
+    h[2] = h[2].replace(' today]', ']')
+    f.write_text(json.dumps(s))
+    box.log.unlink()
+    return h[2]
+
+
+def test_fossify_set_the_evening_before(fbox):
+    at_hour(fbox, 22)
+    fbox.task('add', 'x', 'alarm:3h')
+    fbox.alarms('ring')
+    fbox.alarms('ring')                 # still the evening: left alone
+    [call] = fbox.calls('am')
+    [(_, _, tag)] = fbox.state['handed'].values()
+    assert 'SET_ALARM' in call and tag in call and 'today' not in tag
+
+
+def test_fossify_set_again_on_the_day(fbox):
+    at_hour(fbox, 12)
+    fbox.task('add', 'x', 'alarm:3h')
+    fbox.alarms('ring')
+    before = fbox.state['handed']
+    old = set_yesterday(fbox)
+    assert fbox.alarms('ring').returncode == 0 and fbox.alarms('ring').returncode == 0
+    new, cancel = fbox.calls('am')      # the new one first, and only once
+    [(_, _, tag)] = fbox.state['handed'].values()
+    assert 'SET_ALARM' in new and tag in new and tag.endswith(' today]') and fbox.state['handed'] == before
+    assert 'DISMISS_ALARM' in cancel and cancel.endswith(old) and old not in new
+
+
+def test_fossify_failing_to_set_again_keeps_the_old(fbox):
+    at_hour(fbox, 12)
+    fbox.task('add', 'x', 'alarm:3h')
+    fbox.alarms('ring')
+    old = set_yesterday(fbox)
+    fail = Path(f'{fbox.log}.fail-am')
+    fail.touch()
+    assert fbox.alarms('ring').returncode == 1
+    assert [h[2] for h in fbox.state['handed'].values()] == [old]
+    assert not any('DISMISS_ALARM' in c for c in fbox.calls('am'))
+    fail.unlink()
+    assert fbox.alarms('ring').returncode == 0
+    assert [h[2] for h in fbox.state['handed'].values()] == [old.replace(']', ' today]')]
+
+
+def test_fossify_isnt_set_again_in_the_last_minute(fbox):
+    at_hour(fbox, 12)
+    fbox.task('add', 'x', 'alarm:3h')
+    fbox.alarms('ring')
+    set_yesterday(fbox)
+    f = fbox.dir / 'state/tw-alarms/state.json'
+    s = json.loads(f.read_text())
+    [h] = s['handed'].values()
+    h[1] = int(time.time()) + 45
+    f.write_text(json.dumps(s))
+    fbox.alarms('ring')
+    assert not fbox.calls('am')
 
 
 def test_fossify_waits_until_a_day_before(fbox):

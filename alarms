@@ -580,7 +580,9 @@ def fossify_cancel(tag):
 
 def fossify_sync(state, found, cfg):
     """Bring Fossify in line. It takes an hour and a minute, no date, so only what rings within a day
-    is handed over; it can't be read back, so state.handed is the record: {uuid: [time, minute, tag]}."""
+    is handed over; it can't be read back, so state.handed is the record: {uuid: [time, minute, tag]}.
+    Fossify keeps 'today' or 'tomorrow' with a one-time alarm, not a date, and may move a 'tomorrow' one a
+    day on after midnight. So one set the day before is set again on its day; its tag then ends in ' today]'."""
     now = int(time.time())
     rang = {t['uuid'] for t in found if t['alarm'] == RANG}
     for u, (when, minute, tag) in list(state.handed.items()):
@@ -589,15 +591,25 @@ def fossify_sync(state, found, cfg):
         elif state.set.get(u) != when:
             fossify_cancel(tag)
             del state.handed[u]
+
+    def today(minute):
+        return datetime.fromtimestamp(minute).date() == datetime.fromtimestamp(now).date()
+
     for t in found:
         u, when = t['uuid'], state.set.get(t['uuid'])
-        if when is None or u in state.handed or when > now + 86400 - 300:
+        if when is None or when > now + 86400 - 300:
+            continue
+        old = state.handed.get(u)
+        # In its last minute it's left alone: it may be ringing by the time we're done
+        if old and (old[2].endswith(' today]') or not today(old[1]) or old[1] <= now + 60):
             continue
         # Whole minutes, never early; the current minute would mean tomorrow
         minute = -(-max(when, int(time.time()) + 15) // 60) * 60
-        tag = f'[{u[:8]} {datetime.fromtimestamp(minute):%H:%M}]'
+        tag = f"[{u[:8]} {datetime.fromtimestamp(minute):%H:%M}{' today' if today(minute) else ''}]"
         fossify_set(f"{t['description']} {tag}", minute, cfg)
         state.handed[u] = [when, minute, tag]
+        if old:  # only now, so a failure never leaves the task without an alarm
+            fossify_cancel(old[2])
 
 
 def fossify_ring(cfg):

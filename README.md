@@ -94,7 +94,8 @@ In `~/.task/config/alarm.rc`; a line in `~/.task/local.rc` wins, for one machine
 
 **On Android,** Fossify Clock does the waiting and the ringing (`alarm.clock = fossify` in the phone's
 `local.rc`). It takes an hour and a minute but no date, so alarms are handed over up to a day ahead, and
-cancelled again if the task is done or its alarm moves. They ring on the whole minute, never early.
+cancelled again if the task is done or its alarm moves. One set the day before is set again after midnight, by
+the regular check, because Fossify may otherwise move it a day on. They ring on the whole minute, never early.
 `alarm.sound = Ripple` names one of the phone's own alarm sounds. The regular check is a Termux job, every
 15 minutes at best. Android may drop it, so each run puts it back if it's gone.
 
